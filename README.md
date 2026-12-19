@@ -1,0 +1,132 @@
+# DreamAdvance
+
+Émulateur **Game Boy Advance pour Sega Dreamcast**.
+
+- **Cœur** : [gpSP](https://github.com/libretro/gpsp) (Exophase, équipe
+  libretro), la version libretro maintenue, piloté par son API libretro.
+  Pour l'instant en **interpréteur** (pas encore de recompilateur SH4).
+- **Interface** : celle de snes-dc (Super Famicast), reprise et adaptée :
+  thèmes avec musique, liste des ROMs avec jaquettes, récents / favoris,
+  menu en jeu, save states, screenshots, carte SD ou VMU.
+
+Aucune ROM ni aucun BIOS Nintendo n'est fourni.
+
+## Compiler
+
+Il faut la chaîne KallistiOS 2.x (GCC sh-elf + KOS) et quelques
+bibliothèques de kos-ports dans le sysroot de KOS :
+`libparallax`, `libkmg`, `libvorbis`, `libogg`, `zlib`.
+
+```sh
+source /opt/toolchains/dc/kos/environ.sh
+make              # -> dreamadvance.elf
+make 1ST_READ.BIN # binaire scramblé pour CD-R / CDI
+make cdi          # -> dreamadvance.cdi (flycast, redream, GDEMU, CD-R)
+make run          # envoie l'ELF avec $KOS_LOADER (dc-tool-ip / serial)
+```
+
+`make cdi` prend ce qu'il y a dans `cd/` : mets tes ROMs `.gba` dans
+`cd/roms/` avant. `tools/make_cdi.py` n'a besoin que de python3,
+genisoimage/mkisofs et `cdi4dc` (img4dc) : on peut refaire un CDI avec
+d'autres ROMs à partir de `1ST_READ.BIN`, sans KallistiOS.
+
+Jaquettes : `python3 tools/fetch_boxart.py cd` les télécharge
+(libretro-thumbnails, noms No-Intro), ou
+`python3 tools/make_cdi.py --boxart cd cd/IP.BIN 1ST_READ.BIN dreamadvance.cdi`.
+
+Toolchain utilisée : GCC 13.2.0, binutils 2.42, newlib 4.4.0, KallistiOS
+master de décembre 2026.
+
+## Fonctions
+
+- **Menu en jeu : L + R + Start** : reprendre, save state, load state,
+  screenshot, écrire la sauvegarde du jeu, ajuster l'écran, thème depuis
+  l'écran (carte SD), réglages du jeu, reset, retour au menu.
+- **Save states** : 9 emplacements par jeu (gzip). Une `*` marque les
+  emplacements occupés. Carte SD (`dreamadvance/states`) ou, sans carte,
+  VMU.
+- **Sauvegardes des cartouches** (SRAM, Flash 64/128 Ko, EEPROM) :
+  carte SD `dreamadvance/saves/<jeu>.sav` (format brut, compatible avec les
+  autres émulateurs) ou VMU (compressée). Option **Auto Save Game** :
+  écrite toute seule quand le jeu sauvegarde (SD) ou en ouvrant un menu (VMU).
+- **Screenshots** : BMP 240x160 dans `dreamadvance/screens`.
+- **Liste des ROMs** : s'ouvre dans `cd/roms`, [Recent], [Favorites] (Y),
+  jaquette à côté (`cd/boxart/<nom de la ROM>.bmp`).
+- **Thèmes** (Main Menu > Change Theme, puis Save Settings) : `default`
+  (DreamAdvance), `Midnight`, `Sunset`, `RetroGris`, et quatre thèmes
+  pixel-art (`Plaines16`, `Donjon`, `Circuit7`, `Galaxie`), chacun avec sa
+  musique. Thème fait à partir de l'écran du jeu (carte SD), ou sur PC avec
+  `tools/make_theme_from_images.py`. Un `music.mp3` posé dans un thème est
+  converti en OGG par `make_cdi.py` (ffmpeg).
+- **Image** : 3:2 (proportions GBA), plein écran 4:3 ou « Sharp 2x »
+  (480x320 exact), filtrage bilinéaire, scanlines, **Frame Mixing**
+  (mélange avec l'image précédente par le PVR, pour les jeux qui font
+  clignoter des sprites ou de la transparence une image sur deux),
+  couleurs « écran GBA » (correction LCD de gpSP).
+- **Boutons** : par position (A Dreamcast = B GBA, B = A) ou par lettre
+  (A = A, X = B). Y = Select, gâchettes = L/R, stick = croix aussi.
+- **Réglages par jeu** : frameskip, frame mixing, couleurs, boutons,
+  limite de sprites.
+- **Compteur FPS** : images affichées, images GBA émulées par seconde,
+  part du son produite à temps.
+- **BIOS** : le BIOS libre intégré à gpSP par défaut ; ton propre
+  `gba_bios.bin` est utilisé s'il est sur la carte SD
+  (`dreamadvance/bios/`) ou dans `cd/bios/` (option BIOS : Auto /
+  Built-in / gba_bios.bin ; Boot : Game / BIOS Intro).
+
+## Mémoire
+
+La Dreamcast n'a que 16 Mo. Le programme en prend ~2,6 Mo ; la ROM a
+9 Mo de RAM (`make ROM_MB=n` pour changer). Les ROMs plus grosses
+(16 / 32 Mo) sont lues par blocs de 32 Ko à la demande (cache LRU de
+gpSP) : sur CD ça peut provoquer des petits ralentissements quand le jeu
+va chercher des données éloignées, beaucoup moins depuis une carte SD.
+
+## Ce qui a été changé dans gpSP
+
+Le moins possible, pour pouvoir reprendre les mises à jour :
+- `common.h` : `GBA_SCREEN_PITCH` réglable (256 ici : l'image va dans une
+  texture PVR 256x256 en une seule copie par les store queues) ;
+- `libretro/libretro.c` : avec `DREAMCAST`, l'interface décide des images
+  à dessiner (`dc_skip_this_frame`, cadence calée sur l'horloge du son) ;
+- `sound.h` : inclut `retro_inline.h` (macro `INLINE` manquante) ;
+- `dma_transfer` renommé à la compilation (même nom qu'une fonction KOS).
+
+## Cadence et son
+
+Le son sort à 32768 Hz. Le flux AICA est l'horloge maîtresse : après
+chaque image on attend tant que plus de 3 images de son sont en attente ;
+si l'émulation est en retard, l'image suivante n'est pas dessinée
+(frameskip auto, 4 de suite au plus). Un petit thread garde le tampon AICA
+rempli pendant qu'une image est émulée. Sans son, c'est le timer SH4 qui
+cadence à 59,73 Hz.
+
+## État
+
+- Compile avec la vraie chaîne sh-elf (GCC 13.2 + KOS).
+- Le cœur avec ces réglages (pitch 256, 32768 Hz, frameskip piloté) a été
+  vérifié sur PC avec les ROMs de test libres de
+  [jsmolka/gba-tests](https://github.com/jsmolka/gba-tests) : image
+  correcte, 547,6 échantillons par image, mêmes résultats que gpSP
+  d'origine.
+- Testé dans flycast (BIOS HLE, CDI) : démarrage, thème et musique,
+  liste des ROMs (filtrée sur .gba/.agb/.bin/.mb, avec [Recent]),
+  lancement des jeux, menu L+R+Start avec l'image du jeu en fond, save
+  state et load state (sur VMU), écriture de la sauvegarde du jeu (VMU),
+  retour au menu avec l'image du jeu en pause, menu Options, compteur FPS.
+  Sur les ROMs de test : 57 images affichées, 59/60 émulées, son 100 %.
+- Pas encore testé : de vrais jeux commerciaux (vitesse réelle de
+  l'interpréteur), la carte SD, la vraie console.
+
+## Prochaines étapes
+
+1. Mesurer la vitesse sur vraie console (interpréteur).
+2. **Recompilateur ARM/Thumb -> SH4** (`core/gpsp/sh4/`), sur le modèle des
+   backends ARM/MIPS/x86 de gpSP : c'est ce qui donnera la pleine vitesse.
+3. Rendu des plans et sprites par le PVR (comme dans snes-dc).
+4. Codes de triche (gpSP sait lire GameShark / Action Replay).
+
+## Licences
+
+gpSP : GPL v2. Interface Super Famicast / snes-dc : GPL v2. BIOS libre de
+gpSP : voir `core/gpsp/bios/`. L'ensemble est distribué sous GPL v2.

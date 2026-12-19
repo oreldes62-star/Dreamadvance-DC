@@ -1,0 +1,7 @@
+Facultatif : copie ici le BIOS de ta GBA sous le nom gba_bios.bin
+(ou sur la carte SD : dreamadvance/bios/gba_bios.bin).
+Sans lui, DreamAdvance utilise le BIOS libre intégré à gpSP.
+
+Optional: your own GBA BIOS dump as gba_bios.bin (or on the SD card:
+dreamadvance/bios/gba_bios.bin). Without it the open-source built-in BIOS
+of gpSP is used.

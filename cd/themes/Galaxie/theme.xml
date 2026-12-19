@@ -1,0 +1,25 @@
+<THEME>
+	<LOAD_ROM_IMAGE file="Loading.bmp"/>
+	<MAIN_SCREEN background="Main.bmp">
+		<TITLE text="MAIN MENU" x="56" y="34" color="9FD0FF" border="000020" size="34"/>
+		<MENU x="60" y="106" max_width="264" max_height="328" color="E8F0FF" selected_color="FFB040" border="000020" font_size="28"/>
+		<PAUSED_MINI x="372" y="168" width="224" height="150"/>
+	</MAIN_SCREEN>
+	<OPTIONS_SCREEN background="Options.bmp">
+		<TITLE text="OPTIONS" x="56" y="34" color="9FD0FF" border="000020" size="34"/>
+		<MENU x="60" y="102" max_width="524" max_height="332" color="E8F0FF" selected_color="FFB040" border="000020" font_size="26"/>
+	</OPTIONS_SCREEN>
+	<CONTROLLER_SCREEN background="Options.bmp">
+		<TITLE text="CONTROLLERS" x="56" y="34" color="9FD0FF" border="000020" size="34"/>
+		<MENU x="60" y="102" max_width="524" max_height="332" color="E8F0FF" selected_color="FFB040" border="000020" font_size="26"/>
+	</CONTROLLER_SCREEN>
+	<THEME_SCREEN background="Options.bmp">
+		<TITLE text="THEMES" x="56" y="34" color="9FD0FF" border="000020" size="34"/>
+		<MENU x="60" y="102" max_width="524" max_height="332" color="E8F0FF" selected_color="FFB040" border="000020" font_size="26"/>
+	</THEME_SCREEN>
+	<ROM_SCREEN background="RomSelect.bmp" folder_color="9FD0FF">
+		<TITLE text="LOAD GAME" x="56" y="34" color="9FD0FF" border="000020" size="34"/>
+		<MENU x="48" y="100" max_width="288" max_height="338" color="E8F0FF" selected_color="FFB040" border="000020" font_size="22"/>
+		<BOXART x="372" y="96" width="224" height="344"/>
+	</ROM_SCREEN>
+</THEME>

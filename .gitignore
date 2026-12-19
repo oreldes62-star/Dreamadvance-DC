@@ -1,0 +1,14 @@
+*.o
+*.elf
+*.bin
+!cd/IP.BIN
+!core/gpsp/bios/*.bin
+*.cdi
+*.iso
+romdisk.img
+1ST_READ.BIN
+cd/roms/*
+!cd/roms/LISEZMOI.txt
+cd/boxart/
+cd/bios/*.bin
+__pycache__/

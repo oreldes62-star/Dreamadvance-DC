@@ -1,0 +1,3 @@
+Mets ici tes propres sauvegardes de cartouches Game Boy Advance (.gba).
+Put your own Game Boy Advance cartridge dumps (.gba) here.
+Aucune ROM n'est fournie avec DreamAdvance. / No ROM is included.
