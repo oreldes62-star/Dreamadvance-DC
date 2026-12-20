@@ -1824,7 +1824,9 @@ void LoadROMWorker()
 	struct retro_game_info info;
 	memset(&info, 0, sizeof(info));
 	info.path = rom_filename;
+	dbglog(DBG_INFO, "DreamAdvance: loading %s\n", rom_filename);
 	load_success = retro_load_game(&info);
+	dbglog(DBG_INFO, "DreamAdvance: load %s\n", load_success ? "ok" : "failed");
 }
 
 void OnLoadGame(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)

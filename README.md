@@ -90,7 +90,11 @@ Le moins possible, pour pouvoir reprendre les mises à jour :
 - `libretro/libretro.c` : avec `DREAMCAST`, l'interface décide des images
   à dessiner (`dc_skip_this_frame`, cadence calée sur l'horloge du son) ;
 - `sound.h` : inclut `retro_inline.h` (macro `INLINE` manquante) ;
-- `dma_transfer` renommé à la compilation (même nom qu'une fonction KOS).
+- `dma_transfer` renommé à la compilation (même nom qu'une fonction KOS) ;
+- `gba_memory.c` : tampons de ROM alignés sur 32 octets, et
+  `vfs_implementation.c` : stdio sans tampon. Ensemble, ils laissent
+  KallistiOS lire le disque en DMA directement dans la RAM de la ROM :
+  9 Mo se chargent en ~1 s au lieu de plus d'une minute.
 
 ## Cadence et son
 
@@ -115,8 +119,12 @@ cadence à 59,73 Hz.
   state et load state (sur VMU), écriture de la sauvegarde du jeu (VMU),
   retour au menu avec l'image du jeu en pause, menu Options, compteur FPS.
   Sur les ROMs de test : 57 images affichées, 59/60 émulées, son 100 %.
-- Pas encore testé : de vrais jeux commerciaux (vitesse réelle de
-  l'interpréteur), la carte SD, la vraie console.
+- Jeux testés dans flycast : Pokémon Version Vert Feuille (16 Mo, donc
+  avec lecture par blocs) et Street Fighter Alpha 3 (8 Mo) démarrent,
+  jaquettes trouvées. **Vitesse de l'interpréteur : ~12 images GBA par
+  seconde sur 60 dans Pokémon** (environ 20 %). Sur PC, 80 % du temps
+  part dans l'interpréteur ARM : le recompilateur SH4 est indispensable.
+- Pas encore testé : la carte SD, la vraie console.
 
 ## Prochaines étapes
 

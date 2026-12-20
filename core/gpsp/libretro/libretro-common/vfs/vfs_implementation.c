@@ -446,6 +446,12 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(
             goto error;
 
          stream->fp  = fp;
+#ifdef DREAMCAST
+         /* KallistiOS: unbuffered stdio, so that big reads into 32-byte
+          * aligned buffers go straight to the disc driver (DMA stream)
+          * instead of being copied 1 KB at a time through a stdio buffer */
+         setvbuf(fp, NULL, _IONBF, 0);
+#endif
       }
 
       /* Regarding setvbuf:
