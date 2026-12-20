@@ -95,6 +95,8 @@ DCMenu::DCMenu(plx_fcxt_t* font_context, DCMenu* parent)
 		title_border_color = parent->title_border_color;
 		border_color = parent->border_color;
 		button_callback = NULL;
+		letter_jump = false;
+		m_ltrig_down = m_rtrig_down = false;
 		footer = NULL;
 		title_x = parent->title_x;
 		title_y = parent->title_y;
@@ -124,6 +126,8 @@ DCMenu::DCMenu(plx_fcxt_t* font_context, DCMenu* parent)
 		title_border_color = 0xFF000000;
 		border_color = 0xFF000000;
 		button_callback = NULL;
+		letter_jump = false;
+		m_ltrig_down = m_rtrig_down = false;
 		footer = NULL;
 		title_x = 0;
 		title_y = 0;
@@ -240,7 +244,18 @@ bool DCMenu::PollController()
 			item->m_selectCallback(this, item, item->m_choice_values[item->m_current_choice]);
 	}
 	
-	if (controller->GetLTrig() > 5)
+	if (letter_jump)
+	{
+		/* one press of a trigger: previous / next first letter */
+		bool l = controller->GetLTrig() > 128, r = controller->GetRTrig() > 128;
+		if (l && !m_ltrig_down)
+			JumpLetter(-1);
+		if (r && !m_rtrig_down)
+			JumpLetter(1);
+		m_ltrig_down = l;
+		m_rtrig_down = r;
+	}
+	else if (controller->GetLTrig() > 5)
  	{
  		m_left_analog_buildup += (((float) controller->GetLTrig()) - 5.0f) / 245.0f;
  		if (m_left_analog_buildup > 1.0f)
@@ -252,7 +267,9 @@ bool DCMenu::PollController()
 	else
 		m_left_analog_buildup = 0.0f;
 	
-	if (controller->GetRTrig() > 5)
+	if (letter_jump)
+		;
+	else if (controller->GetRTrig() > 5)
  	{
  		m_right_analog_buildup += (((float) controller->GetRTrig()) - 5.0f) / 245.0f;
  		if (m_right_analog_buildup > 1.0f)
@@ -510,4 +527,44 @@ void DCMenu::Stop(bool cascade)
 	m_running = false;
 	if (cascade && m_parent)
 		m_parent->Stop(true);
+}
+
+/* First letter of an item, upper case; '#' for digits and signs.
+   Folders and [Recent] / [Favorites] entries keep their own place. */
+static char item_letter(const char* t)
+{
+	if (!t)
+		return 0;
+	while (*t == ' ')
+		++t;
+	char c = *t;
+	if (c >= 'a' && c <= 'z')
+		c -= 32;
+	if (!(c >= 'A' && c <= 'Z'))
+		c = '#';
+	return c;
+}
+
+void DCMenu::JumpLetter(int dir)
+{
+	int count = (int) m_items.size();
+	if (count == 0)
+		return;
+	int i = m_current_index;
+	char cur = item_letter(m_items[i]->GetText());
+	if (dir > 0)
+	{
+		while (i < count - 1 && item_letter(m_items[i]->GetText()) == cur)
+			++i;
+	}
+	else
+	{
+		/* go to the start of the previous letter (or of this one) */
+		if (i > 0 && item_letter(m_items[i - 1]->GetText()) != cur)
+			--i;
+		char c = item_letter(m_items[i]->GetText());
+		while (i > 0 && item_letter(m_items[i - 1]->GetText()) == c)
+			--i;
+	}
+	m_current_index = (int16) i;
 }

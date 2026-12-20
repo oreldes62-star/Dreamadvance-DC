@@ -42,31 +42,55 @@ master de décembre 2026.
 ## Fonctions
 
 - **Menu en jeu : L + R + Start** : reprendre, save state, load state,
-  screenshot, écrire la sauvegarde du jeu, ajuster l'écran, thème depuis
-  l'écran (carte SD), réglages du jeu, reset, retour au menu.
+  screenshot, écrire la sauvegarde du jeu, format de l'image, triches,
+  ajuster l'écran, thème depuis l'écran (carte SD), réglages du jeu,
+  reset, retour au menu.
 - **Save states** : 9 emplacements par jeu (gzip). Une `*` marque les
-  emplacements occupés. Carte SD (`dreamadvance/states`) ou, sans carte,
-  VMU.
+  emplacements occupés. Carte SD (`dreamadvance/states`, avec une
+  miniature de l'écran affichée dans la liste) ou, sans carte, VMU.
+- **Reprise automatique** (Options > Resume Where You Left) : en quittant
+  un jeu, son état est sauvé ; au prochain lancement le jeu reprend là
+  (« Reset Game » pour recommencer). Sur VMU il faut la place (~90 blocs).
+- **Avance rapide** : bouton X (disposition « par position ») ou B (« par
+  lettre ») ; vitesse x2 / x3 / x4 / x6, maintenu ou bascule (Options).
+- **Fichiers .zip** : la ROM est lue directement dans le zip. Plus gros
+  que le tampon de ROM (8 Mo) : décompressé une fois sur la carte SD
+  (`dreamadvance/cache`), impossible sans carte SD.
+- **Triches** : fichiers RetroArch `.cht` (codes Code Breaker, ceux que lit
+  gpSP), `cd/cheats/<nom de la ROM>.cht` ou `dreamadvance/cheats/` sur la
+  carte SD ; activées une par une dans le menu en jeu.
+- **Vibreur** (Puru Puru) : pour les cartouches qui vibrent (option Rumble
+  Pack).
+- **Horloge (RTC)** : les jeux avec horloge (Pokémon Rubis / Saphir /
+  Émeraude…) prennent l'heure de la Dreamcast.
 - **Sauvegardes des cartouches** (SRAM, Flash 64/128 Ko, EEPROM) :
   carte SD `dreamadvance/saves/<jeu>.sav` (format brut, compatible avec les
   autres émulateurs) ou VMU (compressée). Option **Auto Save Game** :
   écrite toute seule quand le jeu sauvegarde (SD) ou en ouvrant un menu (VMU).
 - **Screenshots** : BMP 240x160 dans `dreamadvance/screens`.
-- **Liste des ROMs** : s'ouvre dans `cd/roms`, [Recent], [Favorites] (Y),
-  jaquette à côté (`cd/boxart/<nom de la ROM>.bmp`).
+- **Liste des ROMs** : s'ouvre dans `cd/roms` (sous-dossiers possibles),
+  [Recent], [Favorites] (Y), jaquette à côté (`cd/boxart/<nom>.bmp`) ou
+  écran titre (`cd/titles/<nom>.bmp`, bouton X pour passer de l'un à
+  l'autre) ; L / R sautent à la lettre précédente / suivante.
 - **Thèmes** (Main Menu > Change Theme, puis Save Settings) : `default`
   (DreamAdvance), `Midnight`, `Sunset`, `RetroGris`, et quatre thèmes
   pixel-art (`Plaines16`, `Donjon`, `Circuit7`, `Galaxie`), chacun avec sa
   musique. Thème fait à partir de l'écran du jeu (carte SD), ou sur PC avec
   `tools/make_theme_from_images.py`. Un `music.mp3` posé dans un thème est
   converti en OGG par `make_cdi.py` (ffmpeg).
-- **Image** : 3:2 (proportions GBA), plein écran 4:3 ou « Sharp 2x »
-  (480x320 exact), filtrage bilinéaire, scanlines, **Frame Mixing**
+- **Image** : plein écran 4:3 (par défaut), 3:2 (proportions GBA),
+  « Sharp 2x » (480x320 exact) ou « Zoom » (toute la hauteur, proportions
+  GBA, bords coupés) ; aussi dans le menu en jeu. Filtrage bilinéaire,
+  scanlines ou grille LCD, image du thème autour d'une image plus petite,
+  **Frame Mixing**
   (mélange avec l'image précédente par le PVR, pour les jeux qui font
   clignoter des sprites ou de la transparence une image sur deux),
   couleurs « écran GBA » (correction LCD de gpSP).
-- **Boutons** : par position (A Dreamcast = B GBA, B = A) ou par lettre
-  (A = A, X = B). Y = Select, gâchettes = L/R, stick = croix aussi.
+- **Boutons** : par position (A Dreamcast = B GBA, B = A, X = avance
+  rapide) ou par lettre (A = A, X = B, B = avance rapide), ou à ta façon
+  (menu Controller : chaque bouton peut faire A, B, L, R, Start, Select,
+  Turbo A, Turbo B ou avance rapide). Y = Select, gâchettes = L/R, stick =
+  croix aussi.
 - **Réglages par jeu** : frameskip, frame mixing, couleurs, boutons,
   limite de sprites.
 - **Compteur FPS** : images affichées, images GBA émulées par seconde,
@@ -141,8 +165,13 @@ cadence à 59,73 Hz.
   (intro, titre, début du jeu) ; **Street Fighter Alpha 3** (8 Mo) 57
   images/s, emu 59/60, son 100 % en combat. Passer d'un jeu à l'autre
   fonctionne. L'interpréteur faisait ~12/60.
-  Jaquettes trouvées pour les deux.
-- Pas encore testé : la carte SD, la vraie console.
+  Jaquettes et écrans titres trouvés pour les deux.
+- Testé dans flycast aussi : plein écran et Zoom, ROM en .zip, avance
+  rapide (x3 demandé, ~x2,1 obtenu), grille LCD, menu des triches, liste
+  par lettres, écrans titres, reprise automatique (6 rechargements de
+  Pokémon avec l'état sur VMU).
+- Pas encore testé : la carte SD (donc les miniatures des states et les
+  gros zips), le vibreur, l'horloge, la vraie console.
 
 ## Prochaines étapes
 
@@ -150,7 +179,6 @@ cadence à 59,73 Hz.
 2. Optimiser le recompilateur (drapeaux gardés en registres, accès mémoire
    en ligne) pour garder de la marge dans les jeux lourds.
 3. Rendu des plans et sprites par le PVR (comme dans snes-dc).
-4. Codes de triche (gpSP sait lire GameShark / Action Replay).
 
 ## Licences
 

@@ -1,7 +1,8 @@
 /* DreamAdvance - Game Boy Advance emulator for the Sega Dreamcast.
 
-   Emulation core: gpSP (libretro version, interpreter for now), driven
-   through its libretro API by this KallistiOS frontend. The frontend
+   Emulation core: gpSP (libretro version, with an ARM -> SH4
+   recompiler written for the Dreamcast), driven through its libretro
+   API by this KallistiOS frontend. The frontend
    (themes, menu music, ROM list with box art, recent/favourites, in-game
    menu, save states, screenshots, SD card / VMU storage) comes from
    snes-dc. */
@@ -15,6 +16,8 @@
 #include <ctype.h>
 #include <zlib.h>
 #include <stdarg.h>
+#include <stddef.h>
+#include <errno.h>
 
 #include "dc_menu.h"
 #include "dc_utils.h"
@@ -28,6 +31,8 @@
 #include "dc_gamedata.h"
 #include "dc_vmustate.h"
 #include "dc_boxart.h"
+#include "dc_zip.h"
+#include <dc/maple/purupuru.h>
 
 extern "C" {
 #include "libretro.h"
@@ -89,7 +94,7 @@ bool show_fps = false;
 bool menu_music = true;
 uint8 scanlines_level = 0;
 uint8 frameskip_setting = 0;   /* 0 auto, n: draw 1 frame out of n */
-uint8 aspect_mode = 0;         /* 0: 3:2 (letterbox), 1: full 4:3, 2: 2x */
+uint8 aspect_mode = 1;         /* 0: 3:2 (letterbox), 1: full 4:3, 2: 2x, 3: zoom (sides cropped) */
 bool frame_mix = false;
 bool color_fix = false;
 uint8 button_layout = 0;       /* 0 positional (A=B), 1 letters (A=A) */
@@ -97,6 +102,33 @@ bool opt_sprite_limit = true;
 uint8 bios_choice = 0;         /* 0 auto, 1 built-in, 2 official */
 bool boot_bios_intro = false;
 bool use_dynarec = true;       /* ARM -> SH4 recompiler (else interpreter) */
+bool auto_state = true;        /* state saved on quit, loaded with the game */
+bool rumble_on = true;         /* Puru Puru pack for the rumble cartridges */
+bool border_bg = false;        /* theme picture around a smaller game picture */
+uint8 ff_speed = 1;            /* fast forward: index in ff_speeds */
+bool ff_toggle = false;        /* the button switches fast forward on / off */
+static const uint8 ff_speeds[4] = { 2, 3, 4, 6 };
+
+/* Buttons: what each Dreamcast button does. Two presets, or custom. */
+enum { ACT_NONE, ACT_A, ACT_B, ACT_L, ACT_R, ACT_START, ACT_SELECT,
+       ACT_TURBO_A, ACT_TURBO_B, ACT_FF, ACT_COUNT };
+static const char* act_names[ACT_COUNT] = { "None", "GBA A", "GBA B", "GBA L", "GBA R",
+	"Start", "Select", "Turbo A", "Turbo B", "Fast Forward" };
+enum { DCB_A, DCB_B, DCB_X, DCB_Y, DCB_START, DCB_L, DCB_R, DCB_COUNT };
+static const char* dcb_names[DCB_COUNT] = { "A button", "B button", "X button", "Y button",
+	"Start", "L trigger", "R trigger" };
+static const uint8 preset_maps[2][DCB_COUNT] = {
+	/* by position: Dreamcast A (bottom) = GBA B, B (right) = GBA A */
+	{ ACT_B, ACT_A, ACT_FF, ACT_SELECT, ACT_START, ACT_L, ACT_R },
+	/* by letter */
+	{ ACT_A, ACT_FF, ACT_B, ACT_SELECT, ACT_START, ACT_L, ACT_R },
+};
+uint8 custom_map[DCB_COUNT] = { ACT_B, ACT_A, ACT_FF, ACT_SELECT, ACT_START, ACT_L, ACT_R };
+
+static const uint8* button_map()
+{
+	return button_layout == 2 ? custom_map : preset_maps[button_layout ? 1 : 0];
+}
 
 /* global values kept aside while a game uses its own settings */
 static bool game_override = false;
@@ -121,7 +153,7 @@ void InitTheme();
 void ShowSplashIndex(int32 my_index, uint16 duration, uint16 fade_duration, void (*work_func)() = NULL);
 void ShowSplash(const char* filename, uint16 duration, uint16 fade_duration, void (*work_func)() = NULL);
 
-#define SETTINGS_VERSION 1
+#define SETTINGS_VERSION 2
 #define SETTINGS_FILE "dadv01.cfg"
 
 struct SDreamAdvanceSettings
@@ -147,7 +179,16 @@ struct SDreamAdvanceSettings
 	uint8 boot_intro;
 	uint8 interpreter;   /* 1 = interpreter instead of the recompiler */
 	uint8 pad[4];
+	/* version 2 */
+	uint8 buttons[7];
+	uint8 ff_speed;
+	uint8 ff_toggle;
+	uint8 auto_state;
+	uint8 rumble;
+	uint8 border;
+	uint8 pad2[8];
 };
+#define SETTINGS_V1_SIZE offsetof(SDreamAdvanceSettings, buttons)
 
 static void set_aspect(uint8 mode)
 {
@@ -155,6 +196,11 @@ static void set_aspect(uint8 mode)
 	switch (mode)
 	{
 	case 1:  /* fill the 4:3 screen */
+		screen_adjustments.x1 = 0; screen_adjustments.y1 = 0;
+		screen_adjustments.x2 = 640; screen_adjustments.y2 = 480;
+		break;
+	case 3:  /* zoom: full height, GBA proportions, the sides cropped
+	            (the crop is done on the texture, see commit_screen) */
 		screen_adjustments.x1 = 0; screen_adjustments.y1 = 0;
 		screen_adjustments.x2 = 640; screen_adjustments.y2 = 480;
 		break;
@@ -338,6 +384,12 @@ void SaveSettings()
 	s.bios = bios_choice;
 	s.boot_intro = boot_bios_intro;
 	s.interpreter = use_dynarec ? 0 : 1;
+	memcpy(s.buttons, custom_map, DCB_COUNT);
+	s.ff_speed = ff_speed;
+	s.ff_toggle = ff_toggle;
+	s.auto_state = auto_state;
+	s.rumble = rumble_on;
+	s.border = border_bg;
 	if (had_game)
 	{
 		frameskip_setting = keep.skip; frame_mix = keep.frame_mix;
@@ -370,12 +422,13 @@ void LoadSettings()
 	memset(&s, 0, sizeof(s));
 	size_t n = fread(&s, 1, sizeof(s), fp);
 	fclose(fp);
-	if (n < sizeof(s) || s.version != SETTINGS_VERSION)
+	/* version 1 files (first DreamAdvance) are read too */
+	if (!((s.version == 1 && n >= SETTINGS_V1_SIZE) || (s.version == SETTINGS_VERSION && n >= sizeof(s))))
 		return;
 	screen_adjustments.x1 = s.screen_x1; screen_adjustments.y1 = s.screen_y1;
 	screen_adjustments.x2 = s.screen_x2; screen_adjustments.y2 = s.screen_y2;
 	screen_adjustments.xscale = s.screen_xscale; screen_adjustments.yscale = s.screen_yscale;
-	aspect_mode = s.aspect <= 2 ? s.aspect : 0;
+	aspect_mode = s.aspect <= 3 ? s.aspect : 1;
 	bilinear_filtering = s.bilinear_filtering;
 	use_analog = s.use_analog;
 	frameskip_setting = s.frameskip <= 5 ? s.frameskip : 0;
@@ -385,14 +438,32 @@ void LoadSettings()
 	auto_save_sram = s.auto_save_sram;
 	sound_enabled = s.sound_enabled;
 	menu_music = s.menu_music;
-	scanlines_level = s.scanlines <= 3 ? s.scanlines : 0;
+	scanlines_level = s.scanlines <= 4 ? s.scanlines : 0;
 	frame_mix = s.frame_mix;
 	color_fix = s.color_fix;
-	button_layout = s.layout ? 1 : 0;
+	button_layout = s.layout <= 2 ? s.layout : 0;
 	opt_sprite_limit = s.sprite_limit;
 	bios_choice = s.bios <= 2 ? s.bios : 0;
 	boot_bios_intro = s.boot_intro;
 	use_dynarec = !s.interpreter;
+	if (s.version >= 2)
+	{
+		for (int k = 0; k < DCB_COUNT; ++k)
+			custom_map[k] = s.buttons[k] < ACT_COUNT ? s.buttons[k] : ACT_NONE;
+		ff_speed = s.ff_speed < 4 ? s.ff_speed : 1;
+		ff_toggle = s.ff_toggle;
+		auto_state = s.auto_state;
+		rumble_on = s.rumble;
+		border_bg = s.border;
+	}
+	else
+	{
+		/* first settings of DreamAdvance: full screen is the new default */
+		if (button_layout > 1)
+			button_layout = 0;
+		if (aspect_mode == 0)
+			set_aspect(1);
+	}
 }
 
 /* ---------------------------------------------------------------------
@@ -434,22 +505,45 @@ static void texture_init()
 	}
 }
 
-static void commit_quad(pvr_poly_hdr_t* hdr, float x1, float y1, float x2, float y2, uint32 color, float z)
+static void commit_quad(pvr_poly_hdr_t* hdr, float x1, float y1, float x2, float y2, uint32 color, float z,
+	float u1 = 0.0f, float u2 = (float) GBA_W / 256.0f)
 {
 	pvr_vertex_t v;
-	const float u2 = (float) GBA_W / 256.0f, v2 = (float) GBA_H / 256.0f;
+	const float v2 = (float) GBA_H / 256.0f;
 	pvr_prim(hdr, sizeof(pvr_poly_hdr_t));
 	v.argb = color; v.oargb = 0; v.z = z;
-	v.flags = PVR_CMD_VERTEX; v.x = x1; v.y = y2; v.u = 0; v.v = v2; pvr_prim(&v, sizeof(v));
-	v.x = x1; v.y = y1; v.u = 0; v.v = 0; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX; v.x = x1; v.y = y2; v.u = u1; v.v = v2; pvr_prim(&v, sizeof(v));
+	v.x = x1; v.y = y1; v.u = u1; v.v = 0; pvr_prim(&v, sizeof(v));
 	v.x = x2; v.y = y2; v.u = u2; v.v = v2; pvr_prim(&v, sizeof(v));
 	v.flags = PVR_CMD_VERTEX_EOL; v.x = x2; v.y = y1; v.u = u2; v.v = 0; pvr_prim(&v, sizeof(v));
 }
 
+/* columns of the GBA picture shown: all of them, or in zoom mode the
+   middle ones (the picture keeps its 3:2 shape on the full height) */
+static void picture_columns(float* u1, float* u2)
+{
+	float c0 = 0.0f, c1 = (float) GBA_W;
+	if (aspect_mode == 3)
+	{
+		float h = screen_adjustments.y2 - screen_adjustments.y1;
+		float w = screen_adjustments.x2 - screen_adjustments.x1;
+		float shown = w * (float) GBA_H / h;          /* GBA columns that fit */
+		if (shown < GBA_W)
+		{
+			c0 = (GBA_W - shown) / 2.0f;
+			c1 = c0 + shown;
+		}
+	}
+	*u1 = c0 / 256.0f;
+	*u2 = c1 / 256.0f;
+}
+
 static void commit_screen(pvr_poly_hdr_t* hdr, uint32 color = 0xffffffff, float z = 10.0f)
 {
+	float u1, u2;
+	picture_columns(&u1, &u2);
 	commit_quad(hdr, screen_adjustments.x1, screen_adjustments.y1,
-		screen_adjustments.x2, screen_adjustments.y2, color, z);
+		screen_adjustments.x2, screen_adjustments.y2, color, z, u1, u2);
 }
 
 static int last_tex() { return (texture_index - 1) & (TEX_RING - 1); }
@@ -458,11 +552,55 @@ static int last_tex() { return (texture_index - 1) & (TEX_RING - 1); }
    line per GBA line. */
 static pvr_ptr_t scan_tex = NULL;
 static pvr_poly_hdr_t scan_hdr;
+static pvr_ptr_t grid_tex = NULL;
+static pvr_poly_hdr_t grid_hdr;
+
+/* LCD grid: a thin dark line on the right and bottom of every GBA pixel,
+   like the screen of the console (4x4 texels per GBA pixel). */
+static void grid_draw()
+{
+	if (!grid_tex)
+	{
+		grid_tex = pvr_mem_malloc(8 * 8 * 2);
+		if (!grid_tex)
+			return;
+		uint16 px[64];
+		for (int y = 0; y < 8; ++y)
+			for (int x = 0; x < 8; ++x)
+				px[y * 8 + x] = ((x & 3) == 3 || (y & 3) == 3) ? 0xf000 : 0x0000;
+		pvr_txr_load_ex(px, grid_tex, 8, 8, PVR_TXRLOAD_16BPP);
+		pvr_poly_cxt_t c;
+		pvr_poly_cxt_txr(&c, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444, 8, 8, grid_tex, PVR_FILTER_NONE);
+		c.gen.culling = PVR_CULLING_NONE;
+		c.txr.env = PVR_TXRENV_MODULATEALPHA;
+		c.txr.uv_clamp = PVR_UVCLAMP_NONE;
+		pvr_poly_compile(&grid_hdr, &c);
+	}
+	float u1, u2;
+	picture_columns(&u1, &u2);
+	u1 *= 256.0f / 2.0f;       /* 2 GBA pixels per texture width */
+	u2 *= 256.0f / 2.0f;
+	float vmax = GBA_H / 2.0f;
+	float x0 = screen_adjustments.x1, x1 = screen_adjustments.x2;
+	float y0 = screen_adjustments.y1, y1 = screen_adjustments.y2;
+	pvr_prim(&grid_hdr, sizeof(grid_hdr));
+	pvr_vertex_t v;
+	v.oargb = 0; v.argb = 0x58ffffff; v.z = 30.0f;
+	v.flags = PVR_CMD_VERTEX; v.x = x0; v.y = y1; v.u = u1; v.v = vmax; pvr_prim(&v, sizeof(v));
+	v.x = x0; v.y = y0; v.u = u1; v.v = 0; pvr_prim(&v, sizeof(v));
+	v.x = x1; v.y = y1; v.u = u2; v.v = vmax; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL; v.x = x1; v.y = y0; v.u = u2; v.v = 0; pvr_prim(&v, sizeof(v));
+}
 
 static void scanlines_draw()
 {
 	if (!scanlines_level)
 		return;
+	if (scanlines_level == 4)
+	{
+		grid_draw();
+		return;
+	}
 	if (!scan_tex)
 	{
 		scan_tex = pvr_mem_malloc(8 * 8 * 2);
@@ -530,6 +668,50 @@ static void fps_draw()
 	cxt->size = oldsize;
 }
 
+/* Short message over the game (top left), for a few seconds */
+static char toast_text[64] = "";
+static uint64 toast_until = 0;
+static bool ff_active = false;     /* fast forward running */
+static bool ff_mute = false;       /* sound of the extra frames dropped */
+
+static void toast(const char* msg, uint32 ms = 2500)
+{
+	snprintf(toast_text, sizeof(toast_text), "%s", msg);
+	toast_until = timer_ms_gettime64() + ms;
+}
+
+static bool toast_visible()
+{
+	return ff_active || (toast_text[0] && timer_ms_gettime64() < toast_until);
+}
+
+static void toast_draw()
+{
+	char ff[16];
+	const char* msg = NULL;
+	if (toast_text[0] && timer_ms_gettime64() < toast_until)
+		msg = toast_text;
+	else if (ff_active)
+	{
+		sprintf(ff, ">> x%u", (unsigned) ff_speeds[ff_speed & 3]);
+		msg = ff;
+	}
+	if (!msg)
+		return;
+	float oldsize = cxt->size;
+	cxt->size = 24.0f;
+	point_t pos;
+	pos.x = 12; pos.y = 30; pos.z = 50;
+	DrawStringWithBorder(msg, cxt, pos, 0xffffffff, PVR_PACK_COLOR(1.0f, 0, 0, 0));
+	cxt->size = oldsize;
+}
+
+/* theme picture around the game when it does not fill the screen */
+static bool border_visible()
+{
+	return border_bg && main_texture_index >= 0 && (aspect_mode == 0 || aspect_mode == 2);
+}
+
 /* libretro video callback: data NULL = frame skipped by request */
 static void video_refresh(const void* data, unsigned width, unsigned height, size_t pitch)
 {
@@ -551,9 +733,17 @@ static void video_refresh(const void* data, unsigned width, unsigned height, siz
 	pvr_list_begin(PVR_LIST_OP_POLY);
 	commit_screen(&hdr_op[f][texture_index]);
 	pvr_list_finish();
-	if (show_fps || scanlines_level || frame_mix)
+	bool tv = toast_visible(), bv = border_visible();
+	if (show_fps || scanlines_level || frame_mix || tv || bv)
 	{
 		pvr_list_begin(PVR_LIST_TR_POLY);
+		if (bv)
+		{
+			background_texture.SetCurrentIndex(main_texture_index);
+			background_texture.DrawFullscreen(1);
+		}
+		if (tv)
+			toast_draw();
 		if (frame_mix)
 			commit_screen(&hdr_blend[f][last_tex()], 0x80ffffff, 11.0f);
 		scanlines_draw();
@@ -587,6 +777,8 @@ static inline uint32 snd_target() { return 3 * snd_frame_samples(); }
 
 static size_t audio_batch(const int16_t* data, size_t frames)
 {
+	if (ff_mute)
+		return frames;
 	size_t n = frames;
 	/* never overwrite what has not been played yet */
 	if (snd_level() + n > SND_RING_FRAMES)
@@ -764,13 +956,64 @@ static const char* option_value(const char* key)
 	if (!strcmp(key, "gpsp_sprlim")) return opt_sprite_limit ? "disabled" : "enabled";
 	if (!strcmp(key, "gpsp_sound_rate")) return "32768";
 	if (!strcmp(key, "gpsp_rtc")) return "auto";
-	if (!strcmp(key, "gpsp_rumble")) return "disabled";
+	if (!strcmp(key, "gpsp_rumble")) return rumble_on ? "auto" : "disabled";
 	if (!strcmp(key, "gpsp_serial")) return "disabled";
 	if (!strcmp(key, "gpsp_rtc_time_source")) return "system";
 	return NULL;
 }
 
 static char system_dir[64] = "/cd/bios";
+
+/* Rumble: the core asks for a strength every frame; the Puru Puru pack is
+   only told when the motor has to start, change or stop (the maple bus is
+   slow). */
+static uint16 rumble_want = 0, rumble_now = 0;
+
+static bool set_rumble_state(unsigned port, enum retro_rumble_effect effect, uint16_t strength)
+{
+	if (port == 0 && effect == RETRO_RUMBLE_WEAK)
+		rumble_want = strength;
+	return true;
+}
+
+static void rumble_send(uint16 strength)
+{
+	maple_device_t* dev = maple_enum_type(0, MAPLE_FUNC_PURUPURU);
+	if (!dev)
+		return;
+	purupuru_effect_t e;
+	e.raw = 0;
+	if (strength)
+	{
+		e.cont = true;
+		e.motor = 1;
+		uint32 pow = 1 + (strength >> 13);      /* 1..8 */
+		e.fpow = pow > 7 ? 7 : pow;
+		e.freq = 26;
+	}
+	purupuru_rumble(dev, &e);
+}
+
+static void rumble_update()
+{
+	uint16 want = rumble_on ? rumble_want : 0;
+	/* only on / off and big steps are sent */
+	if ((want == 0) != (rumble_now == 0) || (want >> 13) != (rumble_now >> 13))
+	{
+		rumble_send(want);
+		rumble_now = want;
+	}
+}
+
+static void rumble_stop()
+{
+	rumble_want = 0;
+	if (rumble_now)
+	{
+		rumble_send(0);
+		rumble_now = 0;
+	}
+}
 
 static void core_log(enum retro_log_level level, const char* fmt, ...)
 {
@@ -804,6 +1047,9 @@ static bool environment(unsigned cmd, void* data)
 		((struct retro_log_callback*) data)->log = core_log;
 		return true;
 	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+		return true;
+	case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
+		((struct retro_rumble_interface*) data)->set_rumble_state = set_rumble_state;
 		return true;
 	case RETRO_ENVIRONMENT_SET_VARIABLES:
 	case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
@@ -1028,89 +1274,179 @@ static void fill_slot_choices(DCMenuItem* item)
 	}
 }
 
-void OnChooseSaveSlot(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
+#define AUTO_STATE_SLOT 10       /* VMU name A<crc>_10: fits in 12 chars */
+static void read_game_picture(uint16* out);
+
+/* Thumbnail of a state (SD card only, the VMU is too small):
+   <state>.thm, the 240x160 picture, gzip. */
+static void thumb_path(int slot, char* out, size_t out_size)
+{
+	state_path(slot, out, out_size);
+	strncat(out, ".thm", out_size - strlen(out) - 1);
+}
+
+static bool state_save(int slot, bool quiet)
 {
 	char path[0x200], ctemp[0x300];
-	last_state_slot = value;
 	if (!state_alloc() || !retro_serialize(state_buf, state_size))
 	{
 		state_free();
-		ShowMsg("Not enough memory for the state");
-		return;
+		if (!quiet)
+			ShowMsg("Not enough memory for the state");
+		return false;
 	}
 	bool vmu = states_on_vmu();
 	if (vmu)
 		strcpy(path, VMU_STATE_TMP);
 	else
-		state_path(value, path, sizeof(path));
+		state_path(slot, path, sizeof(path));
 	bool ok = write_gz(path, state_buf, state_size, vmu ? 9 : 3);
 	state_free();
 	if (ok && vmu)
 	{
 		char base[200];
 		storage_rom_basename(rom_filename, base, sizeof(base));
-		ok = vmustate_save(path, rom_crc, value, base);
+		ok = vmustate_save(path, rom_crc, slot, base);
 		fs_unlink(path);
 		if (!ok)
 		{
-			ShowMsg("Not enough space on the VMU");
-			return;
+			if (!quiet)
+				ShowMsg("Not enough space on the VMU");
+			return false;
+		}
+	}
+	if (ok && !vmu && have_picture)
+	{
+		uint16* pic = (uint16*) malloc(GBA_W * GBA_H * 2);
+		if (pic)
+		{
+			read_game_picture(pic);
+			thumb_path(slot, path, sizeof(path));
+			write_gz(path, pic, GBA_W * GBA_H * 2, 3);
+			free(pic);
 		}
 	}
 	if (ok)
-	{
 		storage_sync();
-		sprintf(ctemp, "State %i saved (%s)", value, states_place());
+	if (!quiet)
+	{
+		if (ok)
+			sprintf(ctemp, "State %i saved (%s)", slot, states_place());
+		else
+			sprintf(ctemp, "Could not save state %i", slot);
 		ShowMsg(ctemp);
-		pMenu->Stop(true);
+	}
+	return ok;
+}
+
+static bool state_load(int slot, bool quiet)
+{
+	char path[0x200], ctemp[0x300];
+	if (!slot_used(slot))
+	{
+		if (!quiet)
+		{
+			sprintf(ctemp, "Slot %i is empty", slot);
+			ShowMsg(ctemp);
+		}
+		return false;
+	}
+	bool vmu = states_on_vmu();
+	if (vmu)
+	{
+		strcpy(path, VMU_STATE_TMP);
+		if (!vmustate_load(rom_crc, slot, path))
+		{
+			if (!quiet)
+				ShowMsg("Could not read the state from the VMU");
+			return false;
+		}
 	}
 	else
+		state_path(slot, path, sizeof(path));
+	bool ok = state_alloc() && read_gz(path, state_buf, state_size) == (int) state_size
+		&& retro_unserialize(state_buf, state_size);
+	state_free();
+	if (vmu)
+		fs_unlink(path);
+	if (!quiet)
 	{
-		sprintf(ctemp, "Could not save state %i", value);
+		sprintf(ctemp, ok ? "State %i loaded" : "Could not load state %i", slot);
 		ShowMsg(ctemp);
 	}
+	return ok;
+}
+
+/* Thumbnail shown next to the slot list */
+static pvr_ptr_t thumb_tex = NULL;
+static pvr_poly_hdr_t thumb_hdr;
+static int thumb_slot = -1;
+static bool thumb_ok = false;
+
+static void slot_menu_draw(DCMenu* pMenu);
+
+static void thumb_draw(int slot)
+{
+	if (states_on_vmu())
+		return;
+	if (!thumb_tex)
+	{
+		thumb_tex = pvr_mem_malloc(256 * 256 * 2);
+		if (!thumb_tex)
+			return;
+		pvr_poly_cxt_t c;
+		pvr_poly_cxt_txr(&c, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 256, 256, thumb_tex, PVR_FILTER_BILINEAR);
+		pvr_poly_compile(&thumb_hdr, &c);
+	}
+	if (slot != thumb_slot)
+	{
+		thumb_slot = slot;
+		thumb_ok = false;
+		char path[0x200];
+		thumb_path(slot, path, sizeof(path));
+		uint16* pic = (uint16*) malloc(GBA_W * GBA_H * 2);
+		if (pic && storage_file_exists(path) && read_gz(path, pic, GBA_W * GBA_H * 2) == GBA_W * GBA_H * 2)
+		{
+			/* inside an open list: plain writes, not the store queues */
+			volatile uint16* t = (volatile uint16*) thumb_tex;
+			for (int y = 0; y < GBA_H; ++y)
+				for (int x = 0; x < GBA_W; ++x)
+					t[y * 256 + x] = pic[y * GBA_W + x];
+			thumb_ok = true;
+		}
+		free(pic);
+	}
+	if (!thumb_ok)
+		return;
+	/* right half of the screen, with a white frame */
+	float x1 = 330, y1 = 140, x2 = 330 + 270, y2 = 140 + 180;
+	commit_quad(&thumb_hdr, x1, y1, x2, y2, 0xffffffff, 40.0f);
+}
+
+void OnChooseSaveSlot(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
+{
+	last_state_slot = value;
+	thumb_slot = -1;
+	if (state_save(value, false))
+		pMenu->Stop(true);
 }
 
 void OnSaveState(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
 	DCMenu m(cxt, pMenu);
 	m.force_callback_on_select = true;
+	m.SetDrawExtraCallback(slot_menu_draw);
 	DCMenuItem* it = m.AddItem("Save to slot:", OnChooseSaveSlot);
 	it->choice_style = CHOICE_STYLE_BELOW;
 	fill_slot_choices(it);
+	thumb_slot = -1;
 	m.Run();
 }
 
 void OnChooseLoadSlot(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
-	char path[0x200], ctemp[0x300];
 	last_state_slot = value;
-	if (!slot_used(value))
-	{
-		sprintf(ctemp, "Slot %i is empty", value);
-		ShowMsg(ctemp);
-		return;
-	}
-	bool vmu = states_on_vmu();
-	if (vmu)
-	{
-		strcpy(path, VMU_STATE_TMP);
-		if (!vmustate_load(rom_crc, value, path))
-		{
-			ShowMsg("Could not read the state from the VMU");
-			return;
-		}
-	}
-	else
-		state_path(value, path, sizeof(path));
-	bool ok = state_alloc() && read_gz(path, state_buf, state_size) == (int) state_size
-		&& retro_unserialize(state_buf, state_size);
-	state_free();
-	if (vmu)
-		fs_unlink(path);
-	sprintf(ctemp, ok ? "State %i loaded" : "Could not load state %i", value);
-	ShowMsg(ctemp);
-	if (ok)
+	if (state_load(value, false))
 		pMenu->Stop(true);
 }
 
@@ -1118,9 +1454,11 @@ void OnLoadState(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
 	DCMenu m(cxt, pMenu);
 	m.force_callback_on_select = true;
+	m.SetDrawExtraCallback(slot_menu_draw);
 	DCMenuItem* it = m.AddItem("Load from slot:", OnChooseLoadSlot);
 	it->choice_style = CHOICE_STYLE_BELOW;
 	fill_slot_choices(it);
+	thumb_slot = -1;
 	m.Run();
 }
 
@@ -1395,7 +1733,7 @@ static void apply_game_settings()
 	frameskip_setting = g.skip <= 5 ? g.skip : 0;
 	frame_mix = g.frame_mix;
 	color_fix = g.color_fix;
-	button_layout = g.layout ? 1 : 0;
+	button_layout = g.layout <= 2 ? g.layout : 0;
 	opt_sprite_limit = g.sprite_limit;
 	options_changed = true;
 }
@@ -1447,6 +1785,7 @@ void OnGameSettings(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	it = m.AddItem("Buttons (this game)", OnGameLayout);
 	it->AddChoice("By position", 0, button_layout == 0);
 	it->AddChoice("By letter", 1, button_layout == 1);
+	it->AddChoice("Custom", 2, button_layout == 2);
 	it = m.AddItem("Sprite Limit (this game)", OnGameSprites);
 	it->AddChoice("GBA", 1, opt_sprite_limit);
 	it->AddChoice("None", 0, !opt_sprite_limit);
@@ -1461,6 +1800,14 @@ void InGameMenuDrawExtra(DCMenu* pMenu)
 {
 	if (have_picture)
 		commit_screen(&hdr_tr[bilinear_filtering ? 1 : 0][last_tex()], IN_GAME_COLOR);
+}
+
+static void slot_menu_draw(DCMenu* pMenu)
+{
+	InGameMenuDrawExtra(pMenu);
+	DCMenuItem* it = pMenu->GetItem(0);
+	if (it)
+		thumb_draw(it->m_current_choice + 1);
 }
 
 #define SCREEN_ADJUST_ANALOG_THRESHOLD		10
@@ -1545,6 +1892,160 @@ void OnAdjustScreen(DCMenu* pMenu, DCMenuItem* pItem, int value)
 
 void OnResume(DCMenu* pMenu, DCMenuItem* pMenuItem, int value) { pMenu->Stop(); }
 
+/* Cheats: RetroArch .cht files (Code Breaker codes, what gpSP reads),
+   <SD>/dreamadvance/cheats/<game>.cht or /cd/cheats/<game>.cht */
+#define MAX_DC_CHEATS 20
+struct DCCheat
+{
+	char desc[48];
+	char* code;
+	bool on;
+};
+static DCCheat cheats[MAX_DC_CHEATS];
+static int cheat_count = 0;
+
+static void cheats_free()
+{
+	/* every slot: a file can fill slots above cheat_count too */
+	for (int i = 0; i < MAX_DC_CHEATS; ++i)
+	{
+		free(cheats[i].code);
+		cheats[i].code = NULL;
+		cheats[i].desc[0] = 0;
+		cheats[i].on = false;
+	}
+	cheat_count = 0;
+}
+
+/* value of  key = "text"  or  key = true */
+static bool cht_value(const char* line, const char* key, char* out, size_t out_size)
+{
+	size_t kl = strlen(key);
+	while (*line == ' ' || *line == '\t')
+		++line;
+	if (strncmp(line, key, kl) != 0)
+		return false;
+	line += kl;
+	while (*line == ' ' || *line == '\t')
+		++line;
+	if (*line != '=')
+		return false;
+	++line;
+	while (*line == ' ' || *line == '\t')
+		++line;
+	if (*line == '"')
+		++line;
+	size_t n = 0;
+	while (*line && *line != '"' && *line != '\r' && *line != '\n' && n + 1 < out_size)
+		out[n++] = *line++;
+	out[n] = 0;
+	return true;
+}
+
+static void cheats_apply()
+{
+	retro_cheat_reset();
+	for (int i = 0; i < cheat_count; ++i)
+		if (cheats[i].on)
+			retro_cheat_set(i, true, cheats[i].code);
+}
+
+static void cheats_load()
+{
+	cheats_free();
+	char base[200], path[0x200];
+	storage_rom_basename(rom_filename, base, sizeof(base));
+	char* doc = NULL;
+	if (storage_is_sd())
+	{
+		snprintf(path, sizeof(path), SD_ROOT "/cheats/%s.cht", base);
+		doc = read_text_file(path);
+	}
+	if (!doc)
+	{
+		snprintf(path, sizeof(path), "/cd/cheats/%s.cht", base);
+		doc = read_text_file(path);
+	}
+	if (!doc)
+		return;
+	char* line = doc;
+	char key[32], val[1024];
+	while (line && *line)
+	{
+		char* next = strchr(line, '\n');
+		if (next)
+			*next++ = 0;
+		for (int i = 0; i < MAX_DC_CHEATS; ++i)
+		{
+			sprintf(key, "cheat%d_desc", i);
+			if (cht_value(line, key, val, sizeof(val)))
+			{
+				snprintf(cheats[i].desc, sizeof(cheats[i].desc), "%s", val);
+				if (i >= cheat_count)
+					cheat_count = i + 1;
+				break;
+			}
+			sprintf(key, "cheat%d_code", i);
+			if (cht_value(line, key, val, sizeof(val)))
+			{
+				free(cheats[i].code);
+				cheats[i].code = strdup(val);
+				if (i >= cheat_count)
+					cheat_count = i + 1;
+				break;
+			}
+			sprintf(key, "cheat%d_enable", i);
+			if (cht_value(line, key, val, sizeof(val)))
+			{
+				cheats[i].on = !strcmp(val, "true");
+				break;
+			}
+		}
+		line = next;
+	}
+	delete[] doc;
+	/* entries without a code are useless */
+	for (int i = 0; i < cheat_count; ++i)
+	{
+		if (!cheats[i].code)
+			cheats[i].code = strdup("");
+		if (!cheats[i].desc[0])
+			sprintf(cheats[i].desc, "Cheat %d", i + 1);
+		/* the menu font has no lower-case accents etc.: keep it short */
+		cheats[i].desc[30] = 0;
+	}
+	cheats_apply();
+}
+
+void OnCheatToggle(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
+{
+	int i = (int) (intptr_t) pMenuItem->user_data;
+	if (i >= 0 && i < cheat_count)
+	{
+		cheats[i].on = value != 0;
+		cheats_apply();
+	}
+}
+
+void OnCheats(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
+{
+	DCMenu m(cxt, pMenu);
+	m.SetDrawExtraCallback(InGameMenuDrawExtra);
+	m.x = pMenu->x; m.y = pMenu->y; m.depth = pMenu->depth;
+	m.max_width = pMenu->max_width; m.max_height = pMenu->max_height;
+	for (int i = 0; i < cheat_count; ++i)
+	{
+		DCMenuItem* it = m.AddItem(cheats[i].desc, OnCheatToggle);
+		it->user_data = (void*) (intptr_t) i;
+		it->AddChoice("Off", 0, !cheats[i].on);
+		it->AddChoice("On", 1, cheats[i].on);
+	}
+	m.footer = "Left / Right: cheat off / on";
+	m.Run();
+}
+
+void OnQuickPicture(DCMenu* m, DCMenuItem* i, int v) { set_aspect(v); }
+
 void OnReset(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
 	retro_reset();
@@ -1561,6 +2062,8 @@ void OnSaveSRAM(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 
 void OnQuitToMainMenu(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
+	if (auto_state && game_loaded)
+		state_save(AUTO_STATE_SLOT, true);
 	paused = true;
 	pMenu->Stop(true);
 }
@@ -1579,6 +2082,13 @@ void InGameMenu()
 	m.AddItem("Load State", OnLoadState);
 	m.AddItem("Screenshot", OnScreenshot);
 	m.AddItem("Write Game Save", OnSaveSRAM);
+	DCMenuItem* pic = m.AddItem("Picture", OnQuickPicture);
+	pic->AddChoice("3:2", 0, aspect_mode == 0);
+	pic->AddChoice("Full", 1, aspect_mode == 1);
+	pic->AddChoice("2x", 2, aspect_mode == 2);
+	pic->AddChoice("Zoom", 3, aspect_mode == 3);
+	if (cheat_count)
+		m.AddItem("Cheats", OnCheats);
 	DCMenuItem* adjust_item = m.AddItem("Adjust Screen", OnAdjustScreen);
 	adjust_item->user_data = (void*) 1;
 	if (storage_is_sd())
@@ -1608,6 +2118,8 @@ static void wait_buttons_released(DCController* c)
 
 static void OpenInGameMenu(DCController* c)
 {
+	rumble_stop();
+	ff_active = false;
 	game_sound_stop();
 	wait_buttons_released(c);
 	InGameMenu();
@@ -1644,36 +2156,51 @@ static void ReadJoystick()
 	uint32 m = 0;
 	bool up = c->IsPressed(CONT_DPAD_UP), down = c->IsPressed(CONT_DPAD_DOWN);
 	bool left = c->IsPressed(CONT_DPAD_LEFT), right = c->IsPressed(CONT_DPAD_RIGHT);
-	if (use_analog || true)
-	{
-		/* the stick always works too */
-		up |= c->GetJoyY() < -ANALOG_THRESHOLD;
-		down |= c->GetJoyY() > ANALOG_THRESHOLD;
-		left |= c->GetJoyX() < -ANALOG_THRESHOLD;
-		right |= c->GetJoyX() > ANALOG_THRESHOLD;
-	}
+	/* the stick works as a D-pad too */
+	up |= c->GetJoyY() < -ANALOG_THRESHOLD;
+	down |= c->GetJoyY() > ANALOG_THRESHOLD;
+	left |= c->GetJoyX() < -ANALOG_THRESHOLD;
+	right |= c->GetJoyX() > ANALOG_THRESHOLD;
 	if (up) m |= 1 << RETRO_DEVICE_ID_JOYPAD_UP;
 	if (down) m |= 1 << RETRO_DEVICE_ID_JOYPAD_DOWN;
 	if (left) m |= 1 << RETRO_DEVICE_ID_JOYPAD_LEFT;
 	if (right) m |= 1 << RETRO_DEVICE_ID_JOYPAD_RIGHT;
-	if (button_layout == 0)
+
+	bool held[DCB_COUNT];
+	held[DCB_A] = c->IsPressed(CONT_A);
+	held[DCB_B] = c->IsPressed(CONT_B);
+	held[DCB_X] = c->IsPressed(CONT_X);
+	held[DCB_Y] = c->IsPressed(CONT_Y);
+	held[DCB_START] = c->IsPressed(CONT_START);
+	held[DCB_L] = c->GetLTrig() > 128;
+	held[DCB_R] = c->GetRTrig() > 128;
+	static const int act_bit[ACT_COUNT] = { -1,
+		RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B,
+		RETRO_DEVICE_ID_JOYPAD_L, RETRO_DEVICE_ID_JOYPAD_R,
+		RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_SELECT,
+		RETRO_DEVICE_ID_JOYPAD_X /* turbo A */, RETRO_DEVICE_ID_JOYPAD_Y /* turbo B */,
+		-1 };
+	const uint8* map = button_map();
+	bool ff_held = false;
+	for (int k = 0; k < DCB_COUNT; ++k)
 	{
-		/* by position: Dreamcast A (bottom) = GBA B, B (right) = GBA A */
-		if (c->IsPressed(CONT_A)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_B;
-		if (c->IsPressed(CONT_B)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_A;
-		if (c->IsPressed(CONT_X)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_Y;     /* turbo B */
+		if (!held[k])
+			continue;
+		uint8 a = map[k] < ACT_COUNT ? map[k] : ACT_NONE;
+		if (a == ACT_FF)
+			ff_held = true;
+		else if (act_bit[a] >= 0)
+			m |= 1 << act_bit[a];
+	}
+	static bool ff_was_held = false;
+	if (ff_toggle)
+	{
+		if (ff_held && !ff_was_held)
+			ff_active = !ff_active;
 	}
 	else
-	{
-		/* by letter: A = GBA A, X = GBA B */
-		if (c->IsPressed(CONT_A)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_A;
-		if (c->IsPressed(CONT_X)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_B;
-		if (c->IsPressed(CONT_B)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_X;     /* turbo A */
-	}
-	if (c->IsPressed(CONT_Y)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_SELECT;
-	if (c->IsPressed(CONT_START)) m |= 1 << RETRO_DEVICE_ID_JOYPAD_START;
-	if (c->GetLTrig() > 128) m |= 1 << RETRO_DEVICE_ID_JOYPAD_L;
-	if (c->GetRTrig() > 128) m |= 1 << RETRO_DEVICE_ID_JOYPAD_R;
+		ff_active = ff_held;
+	ff_was_held = ff_held;
 	pad_mask = m;
 }
 
@@ -1775,6 +2302,12 @@ void ThemeMenuDrawExtra(DCMenu* pMenu)
 
 void RomMenuButton(DCMenu* pMenu, DCMenuItem* item, int button)
 {
+	if (button == CONT_X)
+	{
+		/* box art <-> title screen */
+		boxart_set_mode(boxart_get_mode() ^ 1);
+		return;
+	}
 	if (button != CONT_Y || item->GetSelectCallback() != DCFileBrowser::OnChooseFile)
 		return;
 	char path[0x300];
@@ -1816,6 +2349,48 @@ static uint32 compute_rom_key()
 }
 
 static bool load_success = false;
+static const char* load_error = NULL;
+static char load_path[0x200];
+
+/* A zipped ROM bigger than the ROM buffer cannot be paged from the zip:
+   it is unpacked once to the SD card (dreamadvance/cache). */
+static bool prepare_zip()
+{
+	int64_t size = dc_zip_open(rom_filename);
+	dc_zip_close();
+	if (size <= 0)
+	{
+		load_error = "No GBA game found in this zip";
+		return false;
+	}
+	if ((uint64_t) size <= (uint64_t) gamepak_buffer_count * 1024 * 1024)
+		return true;      /* read straight into the ROM buffer by the core */
+	if (!storage_is_sd())
+	{
+		load_error = "Zip too big: unzip it, or use an SD card";
+		return false;
+	}
+	char base[200];
+	storage_rom_basename(rom_filename, base, sizeof(base));
+	snprintf(load_path, sizeof(load_path), SD_ROOT "/cache");
+	fs_mkdir(load_path);
+	snprintf(load_path, sizeof(load_path), SD_ROOT "/cache/%s.gba", base);
+	file_t f = fs_open(load_path, O_RDONLY);
+	if (f != FILEHND_INVALID)
+	{
+		bool same = (int64_t) fs_total(f) == size;
+		fs_close(f);
+		if (same)
+			return true;      /* unpacked before */
+	}
+	if (!dc_zip_extract(rom_filename, load_path, NULL))
+	{
+		load_error = "Could not unzip to the SD card";
+		return false;
+	}
+	storage_sync();
+	return true;
+}
 
 void LoadROMWorker()
 {
@@ -1823,11 +2398,18 @@ void LoadROMWorker()
 		retro_unload_game();
 	game_loaded = false;
 	have_picture = false;
+	load_error = NULL;
 	choose_system_dir();
 	options_changed = true;
+	snprintf(load_path, sizeof(load_path), "%s", rom_filename);
+	if (dc_zip_is_zip(rom_filename) && !prepare_zip())
+	{
+		load_success = false;
+		return;
+	}
 	struct retro_game_info info;
 	memset(&info, 0, sizeof(info));
-	info.path = rom_filename;
+	info.path = load_path;
 	dbglog(DBG_INFO, "DreamAdvance: loading %s\n", rom_filename);
 	load_success = retro_load_game(&info);
 	dbglog(DBG_INFO, "DreamAdvance: load %s\n", load_success ? "ok" : "failed");
@@ -1847,7 +2429,10 @@ void OnLoadGame(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	{
 		StartMusic();
 		char ctemp[0x200];
-		sprintf(ctemp, "Could not load rom: %s", rom_filename);
+		if (load_error)
+			snprintf(ctemp, sizeof(ctemp), "%s", load_error);
+		else
+			snprintf(ctemp, sizeof(ctemp), "Could not load rom: %s", rom_filename);
 		ShowMsg(ctemp);
 		pMenu->Stop();
 		return;
@@ -1863,6 +2448,10 @@ void OnLoadGame(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	retro_reset();
 	backup_checksum = backup_sum();
 	backup_dirty = false;
+	cheats_load();
+	/* back where the game was left */
+	if (auto_state && slot_used(AUTO_STATE_SLOT) && state_load(AUTO_STATE_SLOT, true))
+		toast("Resumed  (Reset Game to start over)", 4000);
 	pMenu->Stop(true);
 }
 
@@ -1881,6 +2470,11 @@ void OnChangeSound(DCMenu* m, DCMenuItem* i, int v) { sound_enabled = v ? true :
 void OnChangeBios(DCMenu* m, DCMenuItem* i, int v) { bios_choice = v; }
 void OnChangeBoot(DCMenu* m, DCMenuItem* i, int v) { boot_bios_intro = v ? true : false; }
 void OnChangeCpu(DCMenu* m, DCMenuItem* i, int v) { use_dynarec = v ? true : false; }
+void OnChangeBorder(DCMenu* m, DCMenuItem* i, int v) { border_bg = v != 0; }
+void OnChangeAutoState(DCMenu* m, DCMenuItem* i, int v) { auto_state = v != 0; }
+void OnChangeFFSpeed(DCMenu* m, DCMenuItem* i, int v) { ff_speed = v & 3; }
+void OnChangeFFToggle(DCMenu* m, DCMenuItem* i, int v) { ff_toggle = v != 0; }
+void OnChangeRumble(DCMenu* m, DCMenuItem* i, int v) { rumble_on = v != 0; options_changed = true; }
 
 void OnChangeMenuMusic(DCMenu* m, DCMenuItem* i, int v)
 {
@@ -1903,6 +2497,7 @@ void OnOptions(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	it->AddChoice("3:2 (GBA)", 0, aspect_mode == 0);
 	it->AddChoice("Full Screen", 1, aspect_mode == 1);
 	it->AddChoice("Sharp 2x", 2, aspect_mode == 2);
+	it->AddChoice("Zoom", 3, aspect_mode == 3);
 	it = options_menu.AddItem("Frameskip", OnChangeFrameskip);
 	add_skip_choices(it);
 	it = options_menu.AddItem("Frame Mixing (anti-flicker)", OnChangeFrameMix);
@@ -1916,6 +2511,10 @@ void OnOptions(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	it->AddChoice("Light", 1, scanlines_level == 1);
 	it->AddChoice("Medium", 2, scanlines_level == 2);
 	it->AddChoice("Strong", 3, scanlines_level == 3);
+	it->AddChoice("LCD Grid", 4, scanlines_level == 4);
+	it = options_menu.AddItem("Around the picture", OnChangeBorder);
+	it->AddChoice("Black", 0, !border_bg);
+	it->AddChoice("Theme", 1, border_bg);
 	it = options_menu.AddItem("Sprite Limit", OnChangeSprites);
 	it->AddChoice("GBA", 1, opt_sprite_limit);
 	it->AddChoice("None", 0, !opt_sprite_limit);
@@ -1931,6 +2530,22 @@ void OnOptions(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	it = options_menu.AddItem("Auto Save Game", OnChangeAutoSRAM);
 	it->AddChoice("On", 1, auto_save_sram);
 	it->AddChoice("Off", 0, !auto_save_sram);
+	it = options_menu.AddItem("Resume Where You Left", OnChangeAutoState);
+	it->AddChoice("On", 1, auto_state);
+	it->AddChoice("Off", 0, !auto_state);
+	it = options_menu.AddItem("Fast Forward Speed", OnChangeFFSpeed);
+	for (int k = 0; k < 4; ++k)
+	{
+		char t[8];
+		sprintf(t, "x%u", (unsigned) ff_speeds[k]);
+		it->AddChoice(t, k, ff_speed == k);
+	}
+	it = options_menu.AddItem("Fast Forward Button", OnChangeFFToggle);
+	it->AddChoice("Hold", 0, !ff_toggle);
+	it->AddChoice("Toggle", 1, ff_toggle);
+	it = options_menu.AddItem("Rumble Pack", OnChangeRumble);
+	it->AddChoice("On", 1, rumble_on);
+	it->AddChoice("Off", 0, !rumble_on);
 	it = options_menu.AddItem("BIOS", OnChangeBios);
 	it->AddChoice("Auto", 0, bios_choice == 0);
 	it->AddChoice("Built-in", 1, bios_choice == 1);
@@ -1947,19 +2562,62 @@ void OnOptions(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	options_changed = true;
 }
 
-void OnChangeLayout(DCMenu* m, DCMenuItem* i, int v) { button_layout = v; if (game_override) global_gs.layout = v; }
+static void show_map_in_menu(DCMenu* m)
+{
+	const uint8* map = button_map();
+	for (int k = 0; k < DCB_COUNT; ++k)
+	{
+		DCMenuItem* it = m->GetItem(k + 1);
+		if (it)
+			it->m_current_choice = map[k] < ACT_COUNT ? map[k] : 0;
+	}
+}
+
+void OnChangeLayout(DCMenu* m, DCMenuItem* i, int v)
+{
+	button_layout = v;
+	if (game_override)
+		global_gs.layout = v;
+	show_map_in_menu(m);
+}
+
+/* one button changed: the current layout becomes the custom one */
+void OnChangeButton(DCMenu* m, DCMenuItem* i, int v)
+{
+	int k = (int) (intptr_t) i->user_data;
+	if (button_layout != 2)
+	{
+		memcpy(custom_map, button_map(), DCB_COUNT);
+		button_layout = 2;
+		if (game_override)
+			global_gs.layout = 2;
+		DCMenuItem* preset = m->GetItem(0);
+		if (preset)
+			preset->m_current_choice = 2;
+	}
+	custom_map[k] = (uint8) v;
+}
 void OnChangeAnalog(DCMenu* m, DCMenuItem* i, int v) { use_analog = v ? true : false; }
 
-static const char* layout_help = "Position: A is B, B is A.  Letter: A is A, X is B.  Y is Select";
+static const char* layout_help = "Change a button to make your own layout.  L+R+Start: menu";
 
 void OnConfigureControllers(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 {
 	pvr_wait_ready();
 	background_texture.SetCurrentIndex(controllers_texture_index);
 	controller_menu.RemoveAllItems();
-	DCMenuItem* it = controller_menu.AddItem("Buttons", OnChangeLayout);
+	DCMenuItem* it = controller_menu.AddItem("Layout", OnChangeLayout);
 	it->AddChoice("By position", 0, button_layout == 0);
 	it->AddChoice("By letter", 1, button_layout == 1);
+	it->AddChoice("Custom", 2, button_layout == 2);
+	for (int k = 0; k < DCB_COUNT; ++k)
+	{
+		it = controller_menu.AddItem(dcb_names[k], OnChangeButton);
+		it->user_data = (void*) (intptr_t) k;
+		for (int a = 0; a < ACT_COUNT; ++a)
+			it->AddChoice(act_names[a], a, false);
+	}
+	show_map_in_menu(&controller_menu);
 	controller_menu.footer = layout_help;
 	controller_menu.Run();
 }
@@ -2190,7 +2848,8 @@ void InitTheme()
 	bm->SetTitle(NULL);
 	bm->SetDrawExtraCallback(RomMenuDrawExtra);
 	bm->button_callback = RomMenuButton;
-	bm->footer = "Y: add / remove favorite";
+	bm->footer = "Y: favorite   X: cover / title   L R: letters";
+	bm->letter_jump = true;
 	bm->SetFontContext(cxt);
 	bm->SetFontSize(36.0f);
 	bm->title_slant = 0;
@@ -2265,7 +2924,7 @@ extern "C" int main(int argc, char** argv)
 	dc_maple_init();
 	storage_init();
 	gamedata_load();
-	set_aspect(0);
+	set_aspect(1);
 
 	{
 		file_t d = fs_open("/cd/roms", O_DIR | O_RDONLY);
@@ -2304,6 +2963,8 @@ extern "C" int main(int argc, char** argv)
 	{
 		if (paused)
 		{
+			rumble_stop();
+			ff_active = false;
 			game_sound_stop();
 			flush_backup_if_dirty();
 			in_main_menu_system = true;
@@ -2319,7 +2980,19 @@ extern "C" int main(int argc, char** argv)
 		ReadJoystick();
 		if (paused)
 			continue;
+		if (ff_active)
+		{
+			/* fast forward: extra frames, not drawn, their sound dropped */
+			int keep = dc_skip_this_frame;
+			dc_skip_this_frame = 1;
+			ff_mute = true;
+			for (int k = 1; k < ff_speeds[ff_speed & 3]; ++k)
+				retro_run();
+			ff_mute = false;
+			dc_skip_this_frame = keep;
+		}
 		retro_run();
+		rumble_update();
 		autosave_check();
 		pace_frame();
 	}

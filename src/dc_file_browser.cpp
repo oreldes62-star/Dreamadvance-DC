@@ -106,7 +106,8 @@ bool DCFileBrowser::Browse(bool use_last)
 					/* only game files (no readme, cover or save files) */
 					const char* ext = strrchr(dirinfo->name, '.');
 					if (!ext || !(stricmp(ext, ".gba") == 0 || stricmp(ext, ".agb") == 0
-						|| stricmp(ext, ".bin") == 0 || stricmp(ext, ".mb") == 0))
+						|| stricmp(ext, ".bin") == 0 || stricmp(ext, ".mb") == 0
+						|| stricmp(ext, ".zip") == 0))
 						continue;
 					itemtemp = m_menu.AddItem(dirinfo->name, DCFileBrowser::OnChooseFile);
 					char full[0x200];

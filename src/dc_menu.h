@@ -88,6 +88,7 @@ public:
 	/* X / Y buttons on the current item (button = CONT_X or CONT_Y) */
 	void (*button_callback)(DCMenu* pMenu, DCMenuItem* pItem, int button);
 	const char* footer;       /* help line at the bottom, or NULL */
+	bool letter_jump;         /* L / R jump to the previous / next first letter */
 	int16 title_x;
 	int16 title_y;
 	int16 title_slant;
@@ -101,6 +102,8 @@ protected:
 	CPVRTexture* m_background;
 	float m_left_analog_buildup;
 	float m_right_analog_buildup;
+	bool m_ltrig_down, m_rtrig_down;
+	void JumpLetter(int dir);
 	float m_font_size;
 	float m_original_font_size;
 	uint16 m_current_wait;

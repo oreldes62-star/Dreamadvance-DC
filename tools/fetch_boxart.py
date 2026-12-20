@@ -7,7 +7,8 @@ For every ROM in <cd_dir>/roms (any depth), looks up the cover in the
 libretro-thumbnails collection on GitHub (Named_Boxarts), using the ROM
 file name: No-Intro names such as "Advance Wars (Europe).gba"
 match directly. Covers are written as 24-bit BMP, at most 256x256, to
-<cd_dir>/boxart/<rom name without extension>.bmp, where DreamAdvance shows them
+<cd_dir>/boxart/<rom name without extension>.bmp (and the title screens to
+<cd_dir>/titles/), where DreamAdvance shows them
 next to the ROM list.
 
 Your own images: put a PNG/JPG named like the ROM (without extension) in
@@ -29,13 +30,15 @@ except ImportError:
     raise SystemExit("fetch_boxart: Pillow is needed: pip install pillow")
 
 REPO = "libretro-thumbnails/Nintendo_-_Game_Boy_Advance"
-RAW = "https://raw.githubusercontent.com/%s/master/Named_Boxarts/" % REPO
+RAW = "https://raw.githubusercontent.com/%s/master/%%s/" % REPO
+# libretro folder -> folder on the disc
+KINDS = [("Named_Boxarts", "boxart"), ("Named_Titles", "titles")]
 TREE = "https://api.github.com/repos/%s/git/trees/master?recursive=1" % REPO
 ROM_EXT = {".gba", ".agb", ".bin", ".zip"}
 MAX_SIDE = 256
 REGION_ORDER = ["Europe", "France", "Germany", "USA", "World", "Japan"]
 
-_listing = None
+_listing = {}
 
 
 def libretro_name(name):
@@ -49,42 +52,42 @@ def fetch(url):
         return r.read()
 
 
-def try_download(title):
+def try_download(title, kind):
     try:
-        return fetch(RAW + urllib.parse.quote(libretro_name(title) + ".png"))
+        return fetch((RAW % kind) + urllib.parse.quote(libretro_name(title) + ".png"))
     except Exception:
         return None
 
 
-def listing():
-    """All cover names in the collection (one GitHub API call), or []."""
-    global _listing
-    if _listing is None:
+def listing(kind):
+    """All picture names of a folder in the collection (one GitHub API call), or []."""
+    if not _listing:
         try:
             tree = json.loads(fetch(TREE))["tree"]
-            _listing = [os.path.splitext(os.path.basename(e["path"]))[0]
-                        for e in tree if e["path"].startswith("Named_Boxarts/")]
         except Exception:
-            _listing = []
-    return _listing
+            tree = []
+        for k, _ in KINDS:
+            _listing[k] = [os.path.splitext(os.path.basename(e["path"]))[0]
+                           for e in tree if e["path"].startswith(k + "/")]
+    return _listing.get(kind, [])
 
 
 def base_title(name):
     return name.split(" (")[0].strip().lower()
 
 
-def find_cover(rom_name):
+def find_cover(rom_name, kind):
     # 1. exact No-Intro name, 2. without revision / extra tags
-    data = try_download(rom_name)
+    data = try_download(rom_name, kind)
     if data:
         return data, rom_name
     short = re.sub(r"\s*\((Rev|v)[^)]*\)", "", rom_name)
     if short != rom_name:
-        data = try_download(short)
+        data = try_download(short, kind)
         if data:
             return data, short
     # 3. same game, another region (needs the GitHub API listing)
-    candidates = [n for n in listing() if base_title(n) == base_title(rom_name)]
+    candidates = [n for n in listing(kind) if base_title(n) == base_title(rom_name)]
 
     def rank(n):
         for i, region in enumerate(REGION_ORDER):
@@ -92,7 +95,7 @@ def find_cover(rom_name):
                 return i
         return len(REGION_ORDER)
     for n in sorted(candidates, key=rank):
-        data = try_download(n)
+        data = try_download(n, kind)
         if data:
             return data, n
     return None, None
@@ -109,9 +112,12 @@ def main():
         raise SystemExit(__doc__)
     cd_dir = sys.argv[1]
     roms_dir = os.path.join(cd_dir, "roms")
-    out_dir = os.path.join(cd_dir, "boxart")
-    os.makedirs(out_dir, exist_ok=True)
+    for kind, sub in KINDS:
+        fetch_kind(roms_dir, os.path.join(cd_dir, sub), kind, sub)
 
+
+def fetch_kind(roms_dir, out_dir, kind, sub):
+    os.makedirs(out_dir, exist_ok=True)
     found = missing = 0
     for root, _, files in os.walk(roms_dir):
         for f in sorted(files):
@@ -123,23 +129,23 @@ def main():
             own = next((p for p in own if os.path.exists(p)), None)
             if own:
                 save_bmp(Image.open(own), bmp)
-                print("  [own]   %s" % name)
+                print("  [own]   %s/%s" % (sub, name))
                 found += 1
                 continue
             if os.path.exists(bmp):
-                print("  [ok]    %s" % name)
+                print("  [ok]    %s/%s" % (sub, name))
                 found += 1
                 continue
-            data, used = find_cover(name)
+            data, used = find_cover(name, kind)
             if data:
                 save_bmp(Image.open(io.BytesIO(data)), bmp)
-                note = "" if used == name else "  (cover: %s)" % used
-                print("  [found] %s%s" % (name, note))
+                note = "" if used == name else "  (from: %s)" % used
+                print("  [found] %s/%s%s" % (sub, name, note))
                 found += 1
             else:
-                print("  [none]  %s" % name)
+                print("  [none]  %s/%s" % (sub, name))
                 missing += 1
-    print("fetch_boxart: %d covers, %d missing" % (found, missing))
+    print("fetch_boxart: %s: %d found, %d missing" % (sub, found, missing))
 
 
 if __name__ == "__main__":

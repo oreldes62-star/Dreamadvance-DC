@@ -19,6 +19,9 @@
 
 #include "common.h"
 #include "streams/file_stream.h"
+#ifdef DREAMCAST
+#include <malloc.h>
+#endif
 
 /* Sound */
 #define gbc_sound_tone_control_low(channel, regn)                             \
@@ -2622,7 +2625,41 @@ static u32 evict_gamepak_page(void)
   return ret;
 }
 
+static u8 *load_one_gamepak_page(u32 physical_index);
+
+/* A miss right after the previous page means the game streams through
+ * the ROM (music, cut-scenes...): the next pages come in the same disc
+ * read, which saves a seek each (the seek is most of the cost on CD). */
+#define GAMEPAK_READAHEAD 2
+static u32 gamepak_last_miss = 0xFFFFFFFF;
+
 u8 *load_gamepak_page(u32 physical_index)
+{
+  u32 rom_blocks = gamepak_size >> 15;
+  u8 *ret = load_one_gamepak_page(physical_index);
+  if (rom_blocks && physical_index < rom_blocks)
+  {
+    u32 last = physical_index;
+    if (physical_index == gamepak_last_miss + 1 &&
+        32 * gamepak_buffer_count > 8 * GAMEPAK_READAHEAD)
+    {
+      u32 k;
+      for (k = 1; k <= GAMEPAK_READAHEAD; k++)
+      {
+        u32 idx = physical_index + k;
+        if (idx >= rom_blocks || idx >= gamepak_file_blocks ||
+            memory_map_read[(0x8000000 / (32 * 1024)) + idx])
+          break;
+        load_one_gamepak_page(idx);
+        last = idx;
+      }
+    }
+    gamepak_last_miss = last;
+  }
+  return ret;
+}
+
+static u8 *load_one_gamepak_page(u32 physical_index)
 {
   u32 rom_blocks = gamepak_size >> 15;
   if (rom_blocks == 0)
@@ -3021,11 +3058,102 @@ unsigned memory_write_savestate(u8 *dst)
   return (unsigned int)(dst - startp);
 }
 
+static void reset_gamepak_pages(void)
+{
+  unsigned i;
+  /* Start from a clean page queue: the previous game's LRU order and
+   * physical indexes are stale.  Evicting them would unmap pages of the
+   * new game (old phy_rom indexes) and mismatch queue entries with the
+   * buffer slots the new pages are loaded into. */
+  for (i = 0; i < 1024; i++)
+  {
+    gamepak_blk_queue[i].next_lru = (u16)(i + 1);
+    gamepak_blk_queue[i].phy_rom = -1;
+  }
+  gamepak_lru_head = 0;
+  gamepak_lru_tail = 32 * gamepak_buffer_count - 1;
+  memset(gamepak_sticky_bit, 0, sizeof(gamepak_sticky_bit));
+}
+
+#ifdef DREAMCAST
+#include "../../src/dc_zip.h"
+
+/* ROM inside a .zip: streamed into the ROM buffers.  Only ROMs that fit
+ * entirely are loaded this way (no paging from a zip: the frontend
+ * unpacks bigger ones to the SD card first). */
+static s32 load_gamepak_zip(const char *name)
+{
+  unsigned i, j;
+  int64_t size = dc_zip_open(name);
+  u32 raw_size, rom_blocks, buf_blocks;
+
+  if (size <= 0 || size > (int64_t)0x2000000)
+  {
+    dc_zip_close();
+    return -1;
+  }
+  raw_size = ((u32)size + 0x7FFF) & ~0x7FFF;
+  buf_blocks = (raw_size + gamepak_buffer_blocksize - 1) / gamepak_buffer_blocksize;
+  if (!gamepak_buffer_count || buf_blocks > gamepak_buffer_count)
+  {
+    dc_zip_close();
+    return -1;
+  }
+
+  if (gamepak_mini_rom)
+  {
+    free(gamepak_mini_rom);
+    gamepak_mini_rom = NULL;
+  }
+  gamepak_mini_materialized = false;
+  gamepak_mirror_1m = false;
+  gamepak_file_blocks = raw_size >> 15;
+  /* 1 MiB "mini" ROMs are seen mirrored over 4 MiB, as on hardware */
+  gamepak_size = (raw_size == 0x00100000) ? 0x00400000 : raw_size;
+  rom_blocks = gamepak_size >> 15;
+
+  map_null(read, 0x8000000, 0xD000000);
+  reset_gamepak_pages();
+
+  for (i = 0; i < buf_blocks; i++)
+  {
+    u32 n = dc_zip_read(gamepak_buffers[i], gamepak_buffer_blocksize);
+    if (n < gamepak_buffer_blocksize)
+      memset(gamepak_buffers[i] + n, 0xFF, gamepak_buffer_blocksize - n);
+    for (j = 0; j < 32 && i*32 + j < gamepak_file_blocks; j++)
+    {
+      u32 phyn = i*32 + j;
+      u32 entry = evict_gamepak_page();
+      gamepak_blk_queue[entry].phy_rom = phyn;
+    }
+  }
+  dc_zip_close();
+
+  for (i = 0; i < rom_blocks; i++)
+  {
+    u32 src = i % gamepak_file_blocks;
+    map_rom_entry(read, i, &gamepak_buffers[src / 32][32 * 1024 * (src % 32)], rom_blocks);
+  }
+  return 0;
+}
+#endif
+
 static s32 load_gamepak_raw(const char *name)
 {
   unsigned i, j;
   u32 raw_size;
   int64_t fsize;
+
+  /* the previous game's file stays open when it was paged */
+  if (gamepak_file_large)
+  {
+    filestream_close(gamepak_file_large);
+    gamepak_file_large = NULL;
+  }
+#ifdef DREAMCAST
+  if (dc_zip_is_zip(name))
+    return load_gamepak_zip(name);
+#endif
   gamepak_file_large = filestream_open(name, RETRO_VFS_FILE_ACCESS_READ,
                                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
   if(gamepak_file_large)
@@ -3123,18 +3251,7 @@ static s32 load_gamepak_raw(const char *name)
     // Unmap the ROM space since we will re-map it now
     map_null(read, 0x8000000, 0xD000000);
 
-    /* Start from a clean page queue: the previous game's LRU order and
-     * physical indexes are stale.  Evicting them here would unmap pages
-     * of the new game (old phy_rom indexes) and mismatch queue entries
-     * with the buffer slots the new pages are loaded into. */
-    for (i = 0; i < 1024; i++)
-    {
-      gamepak_blk_queue[i].next_lru = (u16)(i + 1);
-      gamepak_blk_queue[i].phy_rom = -1;
-    }
-    gamepak_lru_head = 0;
-    gamepak_lru_tail = 32 * gamepak_buffer_count - 1;
-    memset(gamepak_sticky_bit, 0, sizeof(gamepak_sticky_bit));
+    reset_gamepak_pages();
 
     // Proceed to read the whole ROM or as much as possible.
     for (i = 0; i < ldblks; i++)

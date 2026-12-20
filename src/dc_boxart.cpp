@@ -30,6 +30,20 @@ static char loaded[256];               /* ROM whose cover is in tex */
 static int settle = 0;
 static bool have_image = false;
 static int img_w = 0, img_h = 0;
+static int mode = 0;                   /* 0: box art, 1: title screen */
+
+static const char *const dirs[2] = { "/cd/boxart", "/cd/titles" };
+
+void boxart_set_mode(int m)
+{
+	if (m != mode) {
+		mode = m;
+		loaded[0] = '\0';         /* reload for the cursor's ROM */
+		settle = BOXART_SETTLE;   /* at once */
+	}
+}
+
+int boxart_get_mode() { return mode; }
 
 static bool boxart_init()
 {
@@ -116,8 +130,14 @@ void boxart_draw(float x, float y, float max_w, float max_h, float z)
 		snprintf(loaded, sizeof(loaded), "%s", wanted);
 		char name[200], path[300];
 		storage_rom_basename(wanted, name, sizeof(name));
-		snprintf(path, sizeof(path), "/cd/boxart/%s.bmp", name);
-		if (load_cover(path)) {
+		/* the picture asked for, else the other one */
+		snprintf(path, sizeof(path), "%s/%s.bmp", dirs[mode], name);
+		bool found = load_cover(path);
+		if (!found) {
+			snprintf(path, sizeof(path), "%s/%s.bmp", dirs[mode ^ 1], name);
+			found = load_cover(path);
+		}
+		if (found) {
 			/* We are inside an open display list, where the store queues
 			   feed the TA: upload with plain 32-bit writes instead of sq_cpy. */
 			volatile uint32_t *dst = (volatile uint32_t *) tex;
