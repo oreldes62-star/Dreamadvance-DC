@@ -119,9 +119,10 @@ cadence à 59,73 Hz.
   state et load state (sur VMU), écriture de la sauvegarde du jeu (VMU),
   retour au menu avec l'image du jeu en pause, menu Options, compteur FPS.
   Sur les ROMs de test : 57 images affichées, 59/60 émulées, son 100 %.
-- Jeux testés dans flycast : Pokémon Version Vert Feuille (16 Mo, donc
-  avec lecture par blocs) et Street Fighter Alpha 3 (8 Mo) démarrent,
-  jaquettes trouvées. **Vitesse de l'interpréteur : ~12 images GBA par
+- Pokémon Version Vert Feuille (16 Mo, donc avec lecture par blocs)
+  testé dans flycast jusqu'aux premiers écrans de jeu ; Street Fighter
+  Alpha 3 (8 Mo) testé seulement avec la version PC du cœur (démarre).
+  Jaquettes trouvées pour les deux. **Vitesse de l'interpréteur : ~12 images GBA par
   seconde sur 60 dans Pokémon** (environ 20 %). Sur PC, 80 % du temps
   part dans l'interpréteur ARM : le recompilateur SH4 est indispensable.
 - Pas encore testé : la carte SD, la vraie console.
