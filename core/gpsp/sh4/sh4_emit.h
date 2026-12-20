@@ -54,9 +54,9 @@
 enum
 {
   SH4FN_execute_load_u8 = 0,
-  SH4FN_execute_load_s8,
+  SH4FN_write_tab,                /* data: sh4_write_fast (inline stores) */
   SH4FN_execute_load_u16,
-  SH4FN_execute_load_s16,
+  SH4FN_tag_tab,                  /* data: sh4_tag_fast (code tags) */
   SH4FN_execute_load_u32,
   SH4FN_execute_store_u8,
   SH4FN_execute_store_u16,
@@ -77,9 +77,13 @@ enum
   SH4FN_sh4_hle_div_arm,
   SH4FN_execute_vram_arm,
   SH4FN_execute_vram_thumb,
+  SH4FN_execute_load_s8,
+  SH4FN_execute_load_s16,
   SH4FN_COUNT
 };
 
+extern u8 *sh4_write_fast[8 * 1024];
+extern u8 *sh4_tag_fast[8 * 1024];
 void sh4_update_gba(u32 pc);
 void sh4_indirect_branch_arm(u32 address);
 void sh4_indirect_branch_thumb(u32 address);
@@ -437,6 +441,124 @@ static inline int sh4_try_short_imm(u8 **tp, u32 rn, u32 value)
 /* Memory handlers are C functions too */
 #define generate_load_call(name)        generate_c_function_call(name)
 
+/* Loads: inline path for EWRAM / IWRAM / VRAM / ROM through the biased
+   map in r13 (sh4_read_fast, see gba_memory.c), r14 = 0x10000000.
+   Anything else (unaligned, I/O, BIOS, unmapped ROM page) goes to the C
+   handler.  a0 = address in, rv (= a0) = value out. */
+#define sh4_movb_ld_r0(n, m)   sh4_nm(0x0, n, m, 0xC)   /* @(r0,Rm) -> Rn, sign-ext */
+#define sh4_movw_ld_r0(n, m)   sh4_nm(0x0, n, m, 0xD)
+#define sh4_fast_map_reg   13
+#define sh4_fast_limit_reg 14
+
+#define sh4_patch_bra(at, target)                                               *((u16 *)(at)) = 0xA000 | ((((target) - ((at) + 4)) >> 1) & 0xFFF)          
+#define sh4_fast_load_body_u32()                                              \
+  sh4_tst_r0(3); _sl[_ns++] = translation_ptr; sh4_bf(0);                     \
+  sh4_movl_ld_r0(reg_rv, reg_s1);                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_nop()
+
+#define sh4_fast_load_body_u16()                                              \
+  sh4_tst_r0(1); _sl[_ns++] = translation_ptr; sh4_bf(0);                     \
+  sh4_movw_ld_r0(reg_rv, reg_s1);                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_extuw(reg_rv, reg_rv)
+
+#define sh4_fast_load_body_s16()                                              \
+  sh4_tst_r0(1); _sl[_ns++] = translation_ptr; sh4_bf(0);                     \
+  sh4_movw_ld_r0(reg_rv, reg_s1);                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_nop()
+
+#define sh4_fast_load_body_u8()                                               \
+  sh4_movb_ld_r0(reg_rv, reg_s1);                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_extub(reg_rv, reg_rv)
+
+#define sh4_fast_load_body_s8()                                               \
+  sh4_movb_ld_r0(reg_rv, reg_s1);                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_nop()
+
+#define generate_fast_load(type, load_pc)                                     \
+  {                                                                           \
+  u8 *_sl[3]; u8 *_bd; int _ns = 0, _k;                                       \
+  sh4_cmphs(reg_a0, sh4_fast_limit_reg);                                      \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_r0, reg_a0);                                                    \
+  sh4_mov_imm(reg_s1, -15);                                                   \
+  sh4_shld(reg_r0, reg_s1);                                                   \
+  sh4_shll2(reg_r0);                                                          \
+  sh4_movl_ld_r0(reg_s1, sh4_fast_map_reg);                                   \
+  sh4_tst(reg_s1, reg_s1);                                                    \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_r0, reg_a0);                                                    \
+  sh4_fast_load_body_##type();                                                \
+  for (_k = 0; _k < _ns; _k++)                                                \
+  sh4_patch_short(_sl[_k], translation_ptr);                                  \
+  generate_load_pc(a1, load_pc);                                              \
+  generate_load_call(execute_load_##type);                                    \
+  sh4_patch_bra(_bd, translation_ptr);                                        \
+  }
+
+/* Stores: inline path for EWRAM / IWRAM through sh4_write_fast (biased
+   data pointers) and sh4_tag_fast (biased pointers to the code tags);
+   a store over translated code (tag != 0) is done again by the C
+   handler, which raises the SMC alert.  a0 = address, a1 = value. */
+#define sh4_movb_st_r0(n, m)   sh4_nm(0x0, n, m, 0x4)   /* Rm -> @(r0,Rn) */
+#define sh4_movw_st_r0(n, m)   sh4_nm(0x0, n, m, 0x5)
+
+/* s3 = page index * 4, s1 = biased data pointer, r0 = address */
+#define sh4_fast_store_tag_check(load_op)                                     \
+  sh4_mov(reg_s1, reg_r0);                                                    \
+  sh4_mov(reg_r0, reg_s3);                                                    \
+  sh4_movl_ld_disp(reg_s2, reg_fn, SH4FN_tag_tab * 4);                        \
+  sh4_movl_ld_r0(reg_s2, reg_s2);                                             \
+  sh4_mov(reg_r0, reg_s1);                                                    \
+  load_op(reg_s2, reg_s2);                                                    \
+  sh4_tst(reg_s2, reg_s2);                                                    \
+  _sl[_ns++] = translation_ptr; sh4_bf(0)                                     \
+
+#define sh4_fast_store_body_u32()                                             \
+  sh4_mov_imm(reg_s2, -4); sh4_and(reg_r0, reg_s2);                           \
+  sh4_movl_st_r0(reg_s1, reg_a1);                                             \
+  sh4_fast_store_tag_check(sh4_movl_ld_r0)                                    \
+
+#define sh4_fast_store_body_aligned_u32()                                     \
+  sh4_mov_imm(reg_s2, -4); sh4_and(reg_r0, reg_s2);                           \
+  sh4_movl_st_r0(reg_s1, reg_a1)                                              \
+
+#define sh4_fast_store_body_u16()                                             \
+  sh4_mov_imm(reg_s2, -2); sh4_and(reg_r0, reg_s2);                           \
+  sh4_movw_st_r0(reg_s1, reg_a1);                                             \
+  sh4_fast_store_tag_check(sh4_movw_ld_r0)                                    \
+
+#define sh4_fast_store_body_u8()                                              \
+  sh4_shlr16(reg_r0); sh4_shlr8(reg_r0);       /* VRAM: C handler */          \
+  sh4_cmpeq_r0(6);                                                            \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_r0, reg_a0);                                                    \
+  sh4_movb_st_r0(reg_s1, reg_a1);                                             \
+  sh4_fast_store_tag_check(sh4_movb_ld_r0)                                    \
+
+#define generate_fast_store(type, slow_prologue)                              \
+{                                                                             \
+  u8 *_sl[4]; u8 *_bd; int _ns = 0, _k;                                       \
+  sh4_cmphs(reg_a0, sh4_fast_limit_reg);                                      \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_s3, reg_a0);                                                    \
+  sh4_mov_imm(reg_s1, -15);                                                   \
+  sh4_shld(reg_s3, reg_s1);                                                   \
+  sh4_shll2(reg_s3);                                                          \
+  sh4_mov(reg_r0, reg_s3);                                                    \
+  sh4_movl_ld_disp(reg_s1, reg_fn, SH4FN_write_tab * 4);                      \
+  sh4_movl_ld_r0(reg_s1, reg_s1);                                             \
+  sh4_tst(reg_s1, reg_s1);                                                    \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_r0, reg_a0);                                                    \
+  sh4_fast_store_body_##type();                                               \
+  _bd = translation_ptr; sh4_bra(0); sh4_nop();                               \
+  for (_k = 0; _k < _ns; _k++)                                                \
+    sh4_patch_short(_sl[_k], translation_ptr);                                \
+  slow_prologue;                                                              \
+  generate_function_call(execute_store_##type);                               \
+  sh4_patch_bra(_bd, translation_ptr);                                        \
+}                                                                             \
+
 #define generate_cycle_update()                                               \
   while (cycle_count > 0)                                                     \
   {                                                                           \
@@ -482,8 +604,99 @@ static inline int sh4_try_short_imm(u8 **tp, u32 rn, u32 value)
   sh4_bra(0);                                                                 \
   sh4_nop()                                                                   \
 
+/* Idle loops: a short Thumb loop that only reads memory and compares,
+   with no value carried from one turn to the next (waiting for a flag
+   set by an interrupt, for VCOUNT...).  Each turn would only burn time:
+   when the branch back is taken, the time slice ends at once (as with
+   gpSP's per-game idle_loop_target_pc). */
+static int sh4_idle_hint = 0;
+
+static int sh4_thumb_idle_loop(u32 target, u32 branch_pc)
+{
+  u32 written = 0, defined = 0, a;
+  u8 *page;
+  if (target >= branch_pc || branch_pc - target > 32 ||
+      (target >> 15) != (branch_pc >> 15) || branch_pc >= 0x10000000)
+    return 0;
+  page = memory_map_read[target >> 15];
+  if (!page)
+    return 0;
+  /* two passes: registers written, then no read before the write */
+  for (int pass = 0; pass < 2; pass++)
+  {
+    defined = 0;
+    for (a = target; a < branch_pc; a += 2)
+    {
+      u32 op = *(u16 *)(page + (a & 0x7FFF));
+      u32 rd = 0, rs = 0, w = 0;     /* masks of read / written registers */
+      u32 r = 0;
+      if (op < 0x1800)                       /* shift by immediate */
+      { r = 1 << ((op >> 3) & 7); w = 1 << (op & 7); }
+      else if (op < 0x2000)                  /* add / sub */
+      {
+        r = 1 << ((op >> 3) & 7);
+        if (!(op & 0x400)) r |= 1 << ((op >> 6) & 7);
+        w = 1 << (op & 7);
+      }
+      else if (op < 0x4000)                  /* mov / cmp / add / sub imm8 */
+      {
+        u32 o = (op >> 11) & 3, n = 1 << ((op >> 8) & 7);
+        if (o == 0) w = n;
+        else if (o == 1) r = n;
+        else { r = n; w = n; }
+      }
+      else if (op < 0x4400)                  /* ALU */
+      {
+        u32 o = (op >> 6) & 15, d = 1 << (op & 7), sr = 1 << ((op >> 3) & 7);
+        if (o == 8 || o == 10 || o == 11) r = d | sr;        /* tst cmp cmn */
+        else if (o == 9 || o == 15) { r = sr; w = d; }       /* neg mvn */
+        else { r = d | sr; w = d; }
+      }
+      else if (op < 0x4800)                  /* hi registers */
+      {
+        u32 o = (op >> 8) & 3;
+        u32 d = (op & 7) | ((op >> 4) & 8), sr = (op >> 3) & 15;
+        if (o == 3 || d == 15) return 0;     /* bx, pc written */
+        if (o == 1) r = (1 << d) | (1 << sr);
+        else if (o == 2) { r = 1 << sr; w = 1 << d; }
+        else { r = (1 << d) | (1 << sr); w = 1 << d; }
+        r &= 0x7FFF;                         /* pc reads are constants */
+      }
+      else if (op < 0x5000)                  /* ldr pc-relative */
+      { w = 1 << ((op >> 8) & 7); }
+      else if (op < 0x6000)                  /* ld/st register offset */
+      {
+        u32 o = (op >> 9) & 7;
+        if (o < 3) return 0;                 /* stores */
+        r = (1 << ((op >> 3) & 7)) | (1 << ((op >> 6) & 7));
+        w = 1 << (op & 7);
+      }
+      else if (op < 0x9000)                  /* ld/st immediate offset */
+      {
+        if (!(op & 0x800)) return 0;         /* stores */
+        r = 1 << ((op >> 3) & 7);
+        w = 1 << (op & 7);
+      }
+      else if (op < 0xA000)                  /* sp-relative */
+      {
+        if (!(op & 0x800)) return 0;
+        r = 1 << 13;
+        w = 1 << ((op >> 8) & 7);
+      }
+      else
+        return 0;
+      (void)rd; (void)rs;
+      if (pass == 1 && (r & written & ~defined))
+        return 0;                            /* value carried between turns */
+      defined |= w;
+      written |= w;
+    }
+  }
+  return 1;
+}
+
 #define generate_branch_no_cycle_update(writeback_location, new_pc)           \
-  if(pc == idle_loop_target_pc)                                               \
+  if(pc == idle_loop_target_pc || sh4_idle_hint)                              \
   {                                                                           \
     sh4_mov_imm(reg_cycles, 0);                                               \
     generate_load_pc(a0, new_pc);                                             \
@@ -1334,8 +1547,7 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
 
 #define arm_access_memory_load(mem_type)                                      \
   cycle_count += 2;                                                           \
-  generate_load_pc(a1, pc);                                                   \
-  generate_load_call(execute_load_##mem_type);                                \
+  generate_fast_load(mem_type, pc);                                           \
   generate_store_reg_pc_no_flags(rv, rd)                                      \
 
 /* the value is read before the address writeback (str r0, [r0, #4]!) */
@@ -1347,8 +1559,7 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
 #define arm_access_memory_store(mem_type)                                     \
   cycle_count++;                                                              \
   generate_mov(a1, t0);                                                       \
-  generate_store_reg_i32(pc + 4, REG_PC);                                     \
-  generate_function_call(execute_store_##mem_type)                            \
+  generate_fast_store(mem_type, generate_store_reg_i32(pc + 4, REG_PC))       \
 
 #define no_op                                                                 \
 
@@ -1427,13 +1638,58 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
   (bit_count[word >> 8] + bit_count[word & 0xFF])                             \
 
 #define arm_block_memory_load()                                               \
-  generate_load_pc(a1, pc);                                                   \
-  generate_load_call(execute_load_u32);                                       \
+  generate_fast_load(u32, pc);                                                \
   generate_store_reg(rv, i)                                                   \
 
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(a1, i, 8);                                             \
-  generate_function_call(execute_store_aligned_u32)                           \
+  generate_fast_store(aligned_u32, )                                          \
+
+#define arm_block_memory_fast_load(writeback_type)                            \
+{                                                                             \
+  u32 _n = word_bit_count(reg_list), _off = 0, _j;                            \
+  if (_n)                                                                     \
+  {                                                                           \
+    sh4_block_fast_check(_n, sh4_block_table_read);                           \
+    for (_j = 0; _j < 16; _j++)                                               \
+      if ((reg_list >> _j) & 1)                                               \
+      {                                                                       \
+        sh4_movl_ld_disp(reg_rv, reg_s1, _off);                               \
+        generate_store_reg(rv, _j);                                           \
+        _off += 4;                                                            \
+      }                                                                       \
+    sh4_block_fast_end_fast();                                                \
+  }                                                                           \
+}                                                                             \
+
+/* stores: only when the base register is not stored (writeback order) */
+#define arm_block_memory_fast_store(writeback_type)                           \
+{                                                                             \
+  u32 _n = word_bit_count(reg_list), _off = 0, _j, _left;                     \
+  if (_n && !((reg_list >> rn) & 1))                                          \
+  {                                                                           \
+    sh4_block_fast_check(_n, sh4_block_table_write);                          \
+    sh4_block_fast_tag_check(_n);                                             \
+    _left = _n;                                                               \
+    for (_j = 0; _j < 16; _j++)                                               \
+      if ((reg_list >> _j) & 1)                                               \
+      {                                                                       \
+        _left--;                                                              \
+        if (_j == 15)                                                         \
+        {                                                                     \
+          generate_load_pc(a1, pc + (_left ? 8 : 12));                        \
+        }                                                                     \
+        else                                                                  \
+        {                                                                     \
+          generate_load_reg(a1, _j);                                          \
+        }                                                                     \
+        sh4_movl_st_disp(reg_s1, reg_a1, _off);                               \
+        _off += 4;                                                            \
+      }                                                                       \
+    arm_block_memory_writeback_post_store(writeback_type);                    \
+    sh4_block_fast_end_fast();                                                \
+  }                                                                           \
+}                                                                             \
 
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
@@ -1441,8 +1697,7 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
 #define arm_block_memory_final_store(writeback_type)                          \
   generate_load_reg_pc(a1, i, 12);                                            \
   arm_block_memory_writeback_post_store(writeback_type);                      \
-  generate_store_reg_i32(pc + 4, REG_PC);                                     \
-  generate_function_call(execute_store_u32)                                   \
+  generate_fast_store(u32, generate_store_reg_i32(pc + 4, REG_PC))            \
 
 #define arm_block_memory_adjust_pc_store()                                    \
 
@@ -1488,6 +1743,57 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
 #define arm_block_memory_writeback_post_store(writeback_type)                 \
   arm_block_memory_writeback_##writeback_type()                               \
 
+/* Block transfers (LDM / STM, PUSH / POP): when all the words are in one
+   page of plain memory, one check and then one SH4 load / store per
+   register (s1 = host address of the first word).  Otherwise, or when the
+   final word of a checked store holds translated code, the per-word path
+   is used.  _sl / _ns: the branches to the per-word path. */
+#define sh4_block_fast_check(nwords, table_load)                              \
+  generate_load_reg(a0, REG_SAVE3);                                           \
+  sh4_cmphs(reg_a0, sh4_fast_limit_reg);                                      \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_mov(reg_s3, reg_a0);                                                    \
+  sh4_mov_imm(reg_s1, -15);                                                   \
+  sh4_shld(reg_s3, reg_s1);                                                   \
+  sh4_shll2(reg_s3);                                                          \
+  sh4_mov(reg_s2, reg_a0);                                                    \
+  sh4_add_imm(reg_s2, (nwords) * 4 - 4);                                      \
+  sh4_shld(reg_s2, reg_s1);                                                   \
+  sh4_shll2(reg_s2);                                                          \
+  sh4_cmpeq(reg_s2, reg_s3);                                                  \
+  _sl[_ns++] = translation_ptr; sh4_bf(0);                                    \
+  sh4_mov(reg_r0, reg_s3);                                                    \
+  table_load;                                                                 \
+  sh4_movl_ld_r0(reg_s1, reg_s1);                                             \
+  sh4_tst(reg_s1, reg_s1);                                                    \
+  _sl[_ns++] = translation_ptr; sh4_bt(0);                                    \
+  sh4_add(reg_s1, reg_a0)                                                     \
+
+#define sh4_block_table_read   sh4_mov(reg_s1, sh4_fast_map_reg)
+#define sh4_block_table_write                                                 \
+  sh4_movl_ld_disp(reg_s1, reg_fn, SH4FN_write_tab * 4)
+
+/* the last word of the run must not hold translated code */
+#define sh4_block_fast_tag_check(nwords)                                      \
+  sh4_mov(reg_r0, reg_s3);                                                    \
+  sh4_movl_ld_disp(reg_s2, reg_fn, SH4FN_tag_tab * 4);                        \
+  sh4_movl_ld_r0(reg_s2, reg_s2);                                             \
+  sh4_add(reg_s2, reg_a0);                                                    \
+  sh4_movl_ld_disp(reg_s2, reg_s2, ((nwords) - 1) * 4);                       \
+  sh4_tst(reg_s2, reg_s2);                                                    \
+  _sl[_ns++] = translation_ptr; sh4_bf(0)                                     \
+
+#define sh4_block_fast_begin()                                                \
+  u8 *_sl[5]; u8 *_bd = NULL; int _ns = 0, _k                                 \
+
+#define sh4_block_fast_end_fast()                                             \
+  _bd = translation_ptr; sh4_bra(0); sh4_nop();                               \
+  for (_k = 0; _k < _ns; _k++)                                                \
+    sh4_patch_short(_sl[_k], translation_ptr)                                 \
+
+#define sh4_block_fast_join()                                                 \
+  if (_bd) { sh4_patch_bra(_bd, translation_ptr); }                           \
+
 #define arm_block_memory(access_type, offset_type, writeback_type, s_bit)     \
 {                                                                             \
   arm_decode_block_trans();                                                   \
@@ -1500,6 +1806,8 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
   generate_store_reg(a0, REG_SAVE3);                                          \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
                                                                               \
+  sh4_block_fast_begin();                                                     \
+  arm_block_memory_fast_##access_type(writeback_type);                        \
   for(i = 0; i < 16; i++)                                                     \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
@@ -1518,6 +1826,7 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
       }                                                                       \
     }                                                                         \
   }                                                                           \
+  sh4_block_fast_join();                                                      \
                                                                               \
   arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
@@ -1726,15 +2035,13 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
 
 #define thumb_access_memory_load(mem_type, reg_rd)                            \
   cycle_count += 2;                                                           \
-  generate_load_pc(a1, pc);                                                   \
-  generate_load_call(execute_load_##mem_type);                                \
+  generate_fast_load(mem_type, pc);                                           \
   generate_store_reg(rv, reg_rd)                                              \
 
 #define thumb_access_memory_store(mem_type, reg_rd)                           \
   cycle_count++;                                                              \
   generate_load_reg(a1, reg_rd);                                              \
-  generate_store_reg_i32(pc + 2, REG_PC);                                     \
-  generate_function_call(execute_store_##mem_type)                            \
+  generate_fast_store(mem_type, generate_store_reg_i32(pc + 2, REG_PC))       \
 
 #define thumb_access_memory_generate_address_pc_relative(offset, _rb, _ro)    \
   generate_load_pc(a0, (offset))                                              \
@@ -1801,30 +2108,98 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
   generate_load_pc(a1, pc);                                                   \
   generate_load_call(execute_load_u32);                                       \
   generate_store_reg(rv, REG_PC);                                             \
+
+/* after the fast / per-word paths join: a0 = the new PC for pop_pc */
+#define thumb_block_memory_tail_pop_pc()                                      \
   generate_indirect_branch_cycle_update(thumb)                                \
+
+#define thumb_block_memory_tail_no()
+#define thumb_block_memory_tail_up()
+#define thumb_block_memory_tail_down()
+#define thumb_block_memory_tail_push_lr()
+
+#define thumb_block_extra_words_no        0
+#define thumb_block_extra_words_up        0
+#define thumb_block_extra_words_down      0
+#define thumb_block_extra_words_pop_pc    1
+#define thumb_block_extra_words_push_lr   1
+/* the final word of these is a checked (u32) store */
+#define thumb_block_checked_store_no      1
+#define thumb_block_checked_store_up      1
+#define thumb_block_checked_store_down    1
+#define thumb_block_checked_store_pop_pc  0
+#define thumb_block_checked_store_push_lr 0
+
+#define thumb_block_fast_load(post_op)                                        \
+{                                                                             \
+  u32 _n = bit_count[reg_list] + thumb_block_extra_words_##post_op;           \
+  u32 _off = 0, _j;                                                           \
+  if (_n)                                                                     \
+  {                                                                           \
+    sh4_block_fast_check(_n, sh4_block_table_read);                           \
+    for (_j = 0; _j < 8; _j++)                                                \
+      if ((reg_list >> _j) & 1)                                               \
+      {                                                                       \
+        sh4_movl_ld_disp(reg_rv, reg_s1, _off);                               \
+        generate_store_reg(rv, _j);                                           \
+        _off += 4;                                                            \
+      }                                                                       \
+    if (thumb_block_extra_words_##post_op)                                    \
+    {                                                                         \
+      sh4_movl_ld_disp(reg_rv, reg_s1, _off);                                 \
+      generate_store_reg(rv, REG_PC);                                         \
+    }                                                                         \
+    sh4_block_fast_end_fast();                                                \
+  }                                                                           \
+}                                                                             \
+
+#define thumb_block_fast_store(post_op)                                       \
+{                                                                             \
+  u32 _n = bit_count[reg_list] + thumb_block_extra_words_##post_op;           \
+  u32 _off = 0, _j;                                                           \
+  if (_n)                                                                     \
+  {                                                                           \
+    sh4_block_fast_check(_n, sh4_block_table_write);                          \
+    if (thumb_block_checked_store_##post_op)                                  \
+    {                                                                         \
+      sh4_block_fast_tag_check(_n);                                           \
+    }                                                                         \
+    for (_j = 0; _j < 8; _j++)                                                \
+      if ((reg_list >> _j) & 1)                                               \
+      {                                                                       \
+        generate_load_reg(a1, _j);                                            \
+        sh4_movl_st_disp(reg_s1, reg_a1, _off);                               \
+        _off += 4;                                                            \
+      }                                                                       \
+    if (thumb_block_extra_words_##post_op)                                    \
+    {                                                                         \
+      generate_load_reg(a1, REG_LR);                                          \
+      sh4_movl_st_disp(reg_s1, reg_a1, _off);                                 \
+    }                                                                         \
+    sh4_block_fast_end_fast();                                                \
+  }                                                                           \
+}                                                                             \
 
 #define thumb_block_memory_extra_push_lr(base_reg)                            \
   generate_load_reg(a0, REG_SAVE3);                                           \
   generate_add_imm(a0, (bit_count[reg_list] * 4));                            \
   generate_load_reg(a1, REG_LR);                                              \
-  generate_function_call(execute_store_aligned_u32)                           \
+  generate_fast_store(aligned_u32, )                                          \
 
 #define thumb_block_memory_load()                                             \
-  generate_load_pc(a1, pc);                                                   \
-  generate_load_call(execute_load_u32);                                       \
+  generate_fast_load(u32, pc);                                                \
   generate_store_reg(rv, i)                                                   \
 
 #define thumb_block_memory_store()                                            \
   generate_load_reg(a1, i);                                                   \
-  generate_function_call(execute_store_aligned_u32)                           \
+  generate_fast_store(aligned_u32, )                                          \
 
 #define thumb_block_memory_final_load()                                       \
   thumb_block_memory_load()                                                   \
 
 #define thumb_block_memory_final_store()                                      \
   generate_load_reg(a1, i);                                                   \
-  generate_store_reg_i32(pc + 2, REG_PC);                                     \
-  generate_function_call(execute_store_u32)                                   \
+  generate_fast_store(u32, generate_store_reg_i32(pc + 2, REG_PC))            \
 
 #define thumb_block_memory_final_no(access_type)                              \
   thumb_block_memory_final_##access_type()                                    \
@@ -1855,6 +2230,8 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
   generate_mov(a0, t0);                                                       \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
                                                                               \
+  sh4_block_fast_begin();                                                     \
+  thumb_block_fast_##access_type(post_op);                                    \
   for(i = 0; i < 8; i++)                                                      \
   {                                                                           \
     if((reg_list >> i) & 0x01)                                                \
@@ -1875,15 +2252,20 @@ u32 function_cc execute_store_cpsr(u32 new_cpsr, u32 user_mask, u32 sys_mask)
   }                                                                           \
                                                                               \
   thumb_block_memory_extra_##post_op();                                       \
+  sh4_block_fast_join();                                                      \
+  thumb_block_memory_tail_##post_op();                                        \
 }                                                                             \
 
 #define thumb_conditional_branch(condition)                                   \
 {                                                                             \
   generate_cycle_update();                                                    \
   generate_condition_##condition(a0);                                         \
+  sh4_idle_hint = sh4_thumb_idle_loop(                                        \
+   block_exits[block_exit_position].branch_target, pc);                       \
   generate_branch_no_cycle_update(                                            \
    block_exits[block_exit_position].branch_source,                            \
    block_exits[block_exit_position].branch_target);                           \
+  sh4_idle_hint = 0;                                                          \
   generate_branch_patch_conditional(backpatch_address, translation_ptr);      \
   block_exit_position++;                                                      \
 }                                                                             \
@@ -1926,9 +2308,12 @@ static void function_cc execute_swi(u32 pc)
   generate_branch()                                                           \
 
 #define thumb_b()                                                             \
+  sh4_idle_hint = sh4_thumb_idle_loop(                                        \
+   block_exits[block_exit_position].branch_target, pc);                       \
   generate_branch_cycle_update(                                               \
    block_exits[block_exit_position].branch_source,                            \
    block_exits[block_exit_position].branch_target);                           \
+  sh4_idle_hint = 0;                                                          \
   block_exit_position++                                                       \
 
 #define thumb_bl()                                                            \
@@ -2020,8 +2405,15 @@ void function_cc sh4_hle_div_arm(void)
 
 /* Register-specified shift (ARM data processing / Thumb ALU).
    kind: 0 lsl 1 lsr 2 asr 3 ror, +4 to update C. */
+#ifdef SH4_COUNT
+unsigned sh4_counts[16];
+#define SH4_CNT(i) sh4_counts[i]++;
+#else
+#define SH4_CNT(i)
+#endif
+
 u32 function_cc sh4_shift_reg(u32 value, u32 amount, u32 kind)
-{
+{ SH4_CNT(0)
   u32 c = reg[REG_C_FLAG];
   amount &= 0xFF;
   if (amount == 0)
@@ -2059,7 +2451,7 @@ u32 function_cc sh4_shift_reg(u32 value, u32 amount, u32 kind)
 #define sh4_rom_page(a)  memory_map_read[(a) >> 15]
 
 u32 function_cc sh4_load_u32(u32 a, u32 pc)
-{
+{ SH4_CNT(1)
   if (!(a & 3))
   {
     switch (a >> 24)
@@ -2080,7 +2472,7 @@ u32 function_cc sh4_load_u32(u32 a, u32 pc)
 }
 
 u32 function_cc sh4_load_u16(u32 a, u32 pc)
-{
+{ SH4_CNT(2)
   if (!(a & 1))
   {
     switch (a >> 24)
@@ -2101,7 +2493,7 @@ u32 function_cc sh4_load_u16(u32 a, u32 pc)
 }
 
 u32 function_cc sh4_load_s16(u32 a, u32 pc)
-{
+{ SH4_CNT(3)
   if (!(a & 1))
   {
     switch (a >> 24)
@@ -2122,7 +2514,7 @@ u32 function_cc sh4_load_s16(u32 a, u32 pc)
 }
 
 u32 function_cc sh4_load_u8(u32 a, u32 pc)
-{
+{ SH4_CNT(4)
   switch (a >> 24)
   {
     case 0x02: return ewram[a & 0x3FFFF];
@@ -2140,12 +2532,12 @@ u32 function_cc sh4_load_u8(u32 a, u32 pc)
 }
 
 u32 function_cc sh4_load_s8(u32 a, u32 pc)
-{
+{ SH4_CNT(5)
   return (u32)(s32)(s8)sh4_load_u8(a, pc);
 }
 
 u32 function_cc sh4_store_u32_c(u32 a, u32 v)
-{
+{ SH4_CNT(6)
   a &= ~3;
   switch (a >> 24)
   {
@@ -2161,7 +2553,7 @@ u32 function_cc sh4_store_u32_c(u32 a, u32 v)
 }
 
 u32 function_cc sh4_store_aligned_u32_c(u32 a, u32 v)
-{
+{ SH4_CNT(7)
   a &= ~3;
   switch (a >> 24)
   {
@@ -2172,7 +2564,7 @@ u32 function_cc sh4_store_aligned_u32_c(u32 a, u32 v)
 }
 
 u32 function_cc sh4_store_u16_c(u32 a, u32 v)
-{
+{ SH4_CNT(8)
   a &= ~1;
   switch (a >> 24)
   {
@@ -2188,7 +2580,7 @@ u32 function_cc sh4_store_u16_c(u32 a, u32 v)
 }
 
 u32 function_cc sh4_store_u8_c(u32 a, u32 v)
-{
+{ SH4_CNT(9)
   switch (a >> 24)
   {
     case 0x02:
@@ -2221,7 +2613,7 @@ u32 function_cc sh4_store_epilogue_c(u32 alert)
 }
 
 u32 function_cc sh4_update_gba_c(u32 pc, s32 cycles)
-{
+{ SH4_CNT(10)
   reg[REG_PC] = pc;
   sh4_collapse_flags();
   return update_gba(cycles);
@@ -2244,9 +2636,9 @@ u32 function_cc sh4_vram_c(u32 pc, u32 thumb, s32 cycles)
 void *sh4_fn_table[SH4FN_COUNT] =
 {
   (void *)sh4_load_u8,
-  (void *)sh4_load_s8,
+  (void *)sh4_write_fast,
   (void *)sh4_load_u16,
-  (void *)sh4_load_s16,
+  (void *)sh4_tag_fast,
   (void *)sh4_load_u32,
   (void *)execute_store_u8,
   (void *)execute_store_u16,
@@ -2266,6 +2658,8 @@ void *sh4_fn_table[SH4FN_COUNT] =
   (void *)sh4_hle_div_arm,
   (void *)execute_vram_arm,
   (void *)execute_vram_thumb,
+  (void *)sh4_load_s8,
+  (void *)sh4_load_s16,
 };
 
 /* ------------------------------------------------------------------ */

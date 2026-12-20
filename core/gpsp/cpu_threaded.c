@@ -3208,7 +3208,15 @@ if (ram_region) {                                                             \
 #define translate_vram_entry(type)
 #endif
 
-bool translate_block_arm(u32 pc, bool ram_region)
+/* The translators are huge (every ARM/Thumb opcode expands the SH4
+   emitter macros inline): size-optimize them to leave RAM for the heap.
+   They only run when a block is first met, so speed barely matters. */
+#ifdef SH4_ARCH
+#define TRANSLATOR_ATTR __attribute__((optimize("Os")))
+#else
+#define TRANSLATOR_ATTR
+#endif
+TRANSLATOR_ATTR bool translate_block_arm(u32 pc, bool ram_region)
 {
   u32 opcode = 0;
   u32 last_opcode;
@@ -3358,7 +3366,7 @@ bool translate_block_arm(u32 pc, bool ram_region)
   return true;
 }
 
-bool translate_block_thumb(u32 pc, bool ram_region)
+TRANSLATOR_ATTR bool translate_block_thumb(u32 pc, bool ram_region)
 {
   u32 opcode = 0;
   u32 last_opcode;

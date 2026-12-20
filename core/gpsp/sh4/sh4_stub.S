@@ -49,6 +49,8 @@ FUNC(sh4_execute_arm_translate_internal)
   mov     r8, r11
   add     #64, r11
   mov.l   .Lfn_table, r12
+  mov.l   .Lread_fast, r13
+  mov.l   .Lram_limit, r14
   mov.l   @(OFF_HALT, r11), r0
   tst     r0, r0
   bt      lookup_pc
@@ -209,6 +211,8 @@ write_epilogue:
   .align 2
 .Lsaved_sp:           .long sh4_saved_sp
 .Lfn_table:           .long SYM(sh4_fn_table)
+.Lread_fast:          .long SYM(sh4_read_fast)
+.Lram_limit:          .long 0x10000000
 .Lblock_lookup_arm:   .long SYM(block_lookup_address_arm)
 .Lblock_lookup_thumb: .long SYM(block_lookup_address_thumb)
 .Lblock_lookup_dual:  .long SYM(block_lookup_address_dual)

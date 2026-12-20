@@ -52,6 +52,11 @@ include $(KOS_BASE)/Makefile.rules
 %.o: %.cc
 	kos-c++ $(CXXFLAGS) $(KOS_CPPFLAGS) -c $< -o $@
 
+# the renderer is the hottest C code: more aggressive optimisation
+VIDEO_OPT ?= -O3
+$(CORE)/video.o: $(CORE)/video.cc
+	kos-c++ $(CXXFLAGS) $(KOS_CPPFLAGS) $(VIDEO_OPT) -c $< -o $@
+
 $(CORE)/bios_data.o: $(CORE)/bios_data.S $(CORE)/bios/open_gba_bios.bin
 	kos-cc $(KOS_CFLAGS) -I$(CORE) -c $< -o $@
 

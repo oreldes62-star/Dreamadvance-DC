@@ -285,6 +285,64 @@ static inline void render_tile_Nbpp(
 }
 
 
+// Dreamcast (SH4): full 4bpp tiles in FULLCOLOR mode through a local copy
+// of the tile's 16-color sub-palette (lpal, refreshed when the sub-palette
+// changes; entry 0 = backdrop).  The base layer and the rows without a
+// transparent pixel are then drawn without a test per pixel.
+template<typename dtype, bool isbase, bool hflip>
+static inline void render_tile_4bpp_full(
+  dtype *dest_ptr, u16 tile, const u8 *tile_base, int vertical_pixel_flip,
+  const u16 *paltbl, u16 *lpal, s32 *lkey)
+{
+  const u8 *tile_ptr = &tile_base[(tile & 0x3FF) * 32];
+  if (tile & 0x800)
+    tile_ptr += vertical_pixel_flip;
+  u32 tilepix = eswap32(*(u32*)tile_ptr);
+  if (!tilepix) {
+    if (isbase) {
+      u16 bg = paltbl[0];
+      for (u32 i = 0; i < 8; i++)
+        dest_ptr[i] = bg;
+    }
+    return;
+  }
+  s32 key = tile >> 12;
+  // a row with no transparent (zero) pixel
+  bool opaque = isbase ||
+    (((tilepix - 0x11111111) & ~tilepix & 0x88888888) == 0);
+  if (opaque && key != *lkey) {
+    const u16 *sp = &paltbl[key << 4];
+    *lkey = key;
+    lpal[0] = paltbl[0];
+    for (u32 i = 1; i < 16; i++)
+      lpal[i] = sp[i];
+  }
+  if (opaque) {
+    if (hflip) {
+      for (u32 i = 0; i < 8; i++, tilepix <<= 4)
+        dest_ptr[i] = lpal[tilepix >> 28];
+    } else {
+      for (u32 i = 0; i < 8; i++, tilepix >>= 4)
+        dest_ptr[i] = lpal[tilepix & 0xF];
+    }
+  } else {
+    const u16 *sp = &paltbl[key << 4];
+    if (hflip) {
+      for (u32 i = 0; i < 8; i++, tilepix <<= 4) {
+        u32 pval = tilepix >> 28;
+        if (pval)
+          dest_ptr[i] = sp[pval];
+      }
+    } else {
+      for (u32 i = 0; i < 8; i++, tilepix >>= 4) {
+        u32 pval = tilepix & 0xF;
+        if (pval)
+          dest_ptr[i] = sp[pval];
+      }
+    }
+  }
+}
+
 template<typename stype, rendtype rdtype, bool isbase, bool is8bpp>
 static void render_scanline_text_fast(u32 layer,
  u32 start, u32 end, void *scanline, const u16 * paltbl)
@@ -353,6 +411,8 @@ static void render_scanline_text_fast(u32 layer,
 
   u32 tile_hoff = hoffset % 8;
   u32 partial_hcnt = 8 - tile_hoff;
+  u16 lpal[16];
+  s32 lkey = -1;
 
   if (tile_hoff) {
     // First partial tile, only right side is visible.
@@ -380,7 +440,15 @@ static void render_scanline_text_fast(u32 layer,
 
   for (u32 i = 0; i < todraw; i++, dest_ptr += 8) {
     u16 tile = eswap16(*map_ptr++);
-    if (tile & 0x400)   // Tile horizontal flip
+    if (rdtype == FULLCOLOR && !is8bpp) {
+      if (tile & 0x400)
+        render_tile_4bpp_full<stype, isbase, true>(
+          dest_ptr, tile, tile_base, vflip_off, paltbl, lpal, &lkey);
+      else
+        render_tile_4bpp_full<stype, isbase, false>(
+          dest_ptr, tile, tile_base, vflip_off, paltbl, lpal, &lkey);
+    }
+    else if (tile & 0x400)   // Tile horizontal flip
       render_tile_Nbpp<stype, rdtype, is8bpp, isbase, true>(
         bg_comb, px_comb, dest_ptr, tile, tile_base, vflip_off, paltbl);
     else
@@ -401,7 +469,15 @@ static void render_scanline_text_fast(u32 layer,
   todraw = end / 8;
   for (u32 i = 0; i < todraw; i++, dest_ptr += 8) {
     u16 tile = eswap16(*map_ptr++);
-    if (tile & 0x400)   // Tile horizontal flip
+    if (rdtype == FULLCOLOR && !is8bpp) {
+      if (tile & 0x400)
+        render_tile_4bpp_full<stype, isbase, true>(
+          dest_ptr, tile, tile_base, vflip_off, paltbl, lpal, &lkey);
+      else
+        render_tile_4bpp_full<stype, isbase, false>(
+          dest_ptr, tile, tile_base, vflip_off, paltbl, lpal, &lkey);
+    }
+    else if (tile & 0x400)   // Tile horizontal flip
       render_tile_Nbpp<stype, rdtype, is8bpp, isbase, true>(
         bg_comb, px_comb, dest_ptr, tile, tile_base, vflip_off, paltbl);
     else

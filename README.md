@@ -170,14 +170,31 @@ cadence à 59,73 Hz.
   rapide (x3 demandé, ~x2,1 obtenu), grille LCD, menu des triches, liste
   par lettres, écrans titres, reprise automatique (6 rechargements de
   Pokémon avec l'état sur VMU).
+- Optimisations (décembre 2026), mesurées avec un profileur par
+  échantillonnage dans flycast (600 images) : **−37 % de temps CPU par
+  image sur Pokémon**, **−18 % sur Street Fighter Alpha 3** :
+  - lectures mémoire en ligne : une table de pointeurs « biaisés »
+    (r13) donne l'octet en 6 instructions pour EWRAM, IWRAM, VRAM et ROM,
+    sans appel C ;
+  - écritures en ligne pour EWRAM / IWRAM / VRAM (16 et 32 bits), avec le
+    contrôle du code recompilé à invalider ;
+  - LDM / STM et PUSH / POP en un bloc quand tous les mots sont dans la
+    même page ;
+  - boucles d'attente (lecture d'un registre jusqu'à un changement)
+    détectées à la traduction : le temps restant est sauté d'un coup ;
+  - rendu des plans en -O3 et chemin rapide pour les tuiles 4 bpp ;
+  - les deux traducteurs compilés en -Os : 240 Ko de RAM rendus au tas
+    (il faut ~430 Ko d'un bloc pour un save state).
+  Résultats identiques à l'avant (qemu-sh4 : mêmes images et mêmes RAM
+  sur 1800 images des deux jeux, tests jsmolka arm / thumb / memory).
 - Pas encore testé : la carte SD (donc les miniatures des states et les
   gros zips), le vibreur, l'horloge, la vraie console.
 
 ## Prochaines étapes
 
 1. Mesurer la vitesse sur vraie console.
-2. Optimiser le recompilateur (drapeaux gardés en registres, accès mémoire
-   en ligne) pour garder de la marge dans les jeux lourds.
+2. Effets de couleur (render_w_effects, ~15 % dans Street Fighter) et
+   drapeaux gardés en registres dans le recompilateur.
 3. Rendu des plans et sprites par le PVR (comme dans snes-dc).
 
 ## Licences

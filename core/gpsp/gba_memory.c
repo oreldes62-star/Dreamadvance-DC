@@ -2560,14 +2560,59 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
 
 // Be sure to do this after loading ROMs.
 
+#if defined(HAVE_DYNAREC) && defined(SH4_ARCH)
+/* The SH4 recompiler reads memory inline through a copy of the read map
+ * holding "biased" pointers (page pointer - page address, so that
+ * biased + address is the byte), only for the plain memories (EWRAM,
+ * IWRAM, VRAM, ROM); 0 elsewhere (BIOS, I/O... go to the C handlers). */
+u8 *sh4_read_fast[8 * 1024];
+/* Inline stores: EWRAM and IWRAM only (data and code-tag pointers) */
+u8 *sh4_write_fast[8 * 1024];
+u8 *sh4_tag_fast[8 * 1024];
+
+static inline void map_set_read(u32 idx, u8 *ptr)
+{
+  u32 region = idx >> 9;
+  memory_map_read[idx] = ptr;
+  sh4_write_fast[idx] = NULL;
+  sh4_tag_fast[idx] = NULL;
+  if (ptr && region == 2)
+  {
+    sh4_write_fast[idx] = ptr - (idx << 15);
+    sh4_tag_fast[idx] = ptr + 0x40000 - (idx << 15);
+  }
+  else if (ptr && region == 3)
+  {
+    sh4_write_fast[idx] = ptr - (idx << 15);
+    sh4_tag_fast[idx] = ptr - 0x8000 - (idx << 15);
+  }
+  else if (ptr && region == 6)
+  {
+    /* VRAM: plain 16/32-bit writes (8-bit ones go to the C handler).
+       No code lives in VRAM; the tag pointer reuses the last 32 KB of
+       the EWRAM tag area (nearly always 0, and a non-zero tag only
+       sends the write to the C handler, which is always correct). */
+    sh4_write_fast[idx] = ptr - (idx << 15);
+    sh4_tag_fast[idx] = ewram + 0x78000 - (idx << 15);
+  }
+  if (ptr && (region == 2 || region == 3 || region == 6 ||
+              (region >= 8 && region <= 13)))
+    sh4_read_fast[idx] = ptr - (idx << 15);
+  else
+    sh4_read_fast[idx] = NULL;
+}
+#else
+#define map_set_read(idx, ptr) memory_map_read[idx] = (ptr)
+#endif
+
 #define map_rom_entry(type, idx, ptr, mirror_blocks) {                        \
   unsigned mcount;                                                            \
   for(mcount = 0; mcount < 1024; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0x8000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-    memory_map_##type[(0xA000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
+    map_set_##type((0x8000000 / (32 * 1024)) + (idx) + mcount, (ptr));        \
+    map_set_##type((0xA000000 / (32 * 1024)) + (idx) + mcount, (ptr));        \
   }                                                                           \
   for(mcount = 0; mcount <  512; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0xC000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
+    map_set_##type((0xC000000 / (32 * 1024)) + (idx) + mcount, (ptr));        \
   }                                                                           \
 }
 
@@ -2575,25 +2620,25 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   for(map_offset = (start) / 0x8000; map_offset <                             \
    ((end) / 0x8000); map_offset++)                                            \
   {                                                                           \
-    memory_map_##type[map_offset] =                                           \
-     ((u8 *)region) + ((map_offset % mirror_blocks) * 0x8000);                \
+    map_set_##type(map_offset,                                                \
+     ((u8 *)region) + ((map_offset % mirror_blocks) * 0x8000));               \
   }                                                                           \
 
 #define map_null(type, start, end) {                                          \
   u32 map_offset;                                                             \
   for(map_offset = start / 0x8000; map_offset < (end / 0x8000);               \
    map_offset++)                                                              \
-    memory_map_##type[map_offset] = NULL;                                     \
+    map_set_##type(map_offset, NULL);                                         \
 }
 
 #define map_vram(type)                                                        \
   for(map_offset = 0x6000000 / 0x8000; map_offset < (0x7000000 / 0x8000);     \
    map_offset += 4)                                                           \
   {                                                                           \
-    memory_map_##type[map_offset] = vram;                                     \
-    memory_map_##type[map_offset + 1] = vram + 0x8000;                        \
-    memory_map_##type[map_offset + 2] = vram + (0x8000 * 2);                  \
-    memory_map_##type[map_offset + 3] = vram + (0x8000 * 2);                  \
+    map_set_##type(map_offset, vram);                                     \
+    map_set_##type(map_offset + 1, vram + 0x8000);                        \
+    map_set_##type(map_offset + 2, vram + (0x8000 * 2));                  \
+    map_set_##type(map_offset + 3, vram + (0x8000 * 2));                  \
   }                                                                           \
 
 
