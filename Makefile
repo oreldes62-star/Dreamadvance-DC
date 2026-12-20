@@ -16,8 +16,9 @@ CORE_C = $(CORE)/main.c $(CORE)/gba_memory.c $(CORE)/savestate.c $(CORE)/input.c
          $(LRC)/file/file_path.c $(LRC)/file/file_path_io.c \
          $(LRC)/streams/file_stream.c $(LRC)/string/stdstring.c \
          $(LRC)/time/rtime.c $(LRC)/vfs/vfs_implementation.c
+CORE_C += $(CORE)/cpu_threaded.c
 CORE_CC = $(CORE)/video.cc $(CORE)/cpu.cc
-CORE_S  = $(CORE)/bios_data.S
+CORE_S  = $(CORE)/bios_data.S $(CORE)/sh4/sh4_stub.S
 
 FRONT_CPP = src/dc_main.cpp src/dc_utils.cpp src/dc_vmu.cpp src/dc_menu.cpp \
             src/dc_controller.cpp src/dc_file_browser.cpp src/pvr_texture.cpp \
@@ -31,10 +32,11 @@ KOS_ROMDISK_DIR = src/romdisk
 
 # ROM_BUFFER_SIZE: MB of RAM for the cartridge; bigger ROMs are paged in
 # from the disc / SD card in 32 KB blocks (gpSP's LRU cache).
-ROM_MB ?= 9
+ROM_MB ?= 8
 GBA_DEFS = -DDREAMCAST -D__LIBRETRO__ -DFRONTEND_SUPPORTS_RGB565 \
            -DGBA_SCREEN_PITCH=256 -DROM_BUFFER_SIZE=$(ROM_MB) \
            -Ddma_transfer=gba_dma_transfer \
+           -DHAVE_DYNAREC -DSH4_ARCH -DSMALL_TRANSLATION_CACHE \
            -I$(CORE) -I$(CORE)/libretro -I$(LRC)/include
 
 OPT ?= -O2
@@ -52,6 +54,9 @@ include $(KOS_BASE)/Makefile.rules
 
 $(CORE)/bios_data.o: $(CORE)/bios_data.S $(CORE)/bios/open_gba_bios.bin
 	kos-cc $(KOS_CFLAGS) -I$(CORE) -c $< -o $@
+
+$(CORE)/sh4/sh4_stub.o: $(CORE)/sh4/sh4_stub.S $(CORE)/gpsp_config.h
+	kos-cc $(KOS_CFLAGS) $(GBA_DEFS) -c $< -o $@
 
 $(TARGET): $(OBJS)
 	kos-c++ -o $(TARGET) $(OBJS) $(LIBS)

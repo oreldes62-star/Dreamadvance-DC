@@ -250,6 +250,8 @@ typedef struct
   #include "arm/arm_emit.h"
 #elif defined(ARM64_ARCH)
   #include "arm/arm64_emit.h"
+#elif defined(SH4_ARCH)
+  #include "sh4/sh4_emit.h"
 #else
   #include "x86/x86_emit.h"
 #endif
@@ -280,6 +282,18 @@ typedef struct
     __clear_cache(baseaddr, endptr);
   }
 #elif defined(MIPS_ARCH)
+  void platform_cache_sync(void *baseaddr, void *endptr) {
+    __builtin___clear_cache(baseaddr, endptr);
+  }
+#elif defined(SH4_ARCH) && defined(_arch_dreamcast)
+  #include <arch/cache.h>
+  void platform_cache_sync(void *baseaddr, void *endptr) {
+    uintptr_t start = ((uintptr_t)baseaddr) & ~31;
+    size_t len = ((uintptr_t)endptr) - start + 32;
+    dcache_wback_range(start, len);
+    icache_sync_range(start, len);
+  }
+#elif defined(SH4_ARCH)
   void platform_cache_sync(void *baseaddr, void *endptr) {
     __builtin___clear_cache(baseaddr, endptr);
   }

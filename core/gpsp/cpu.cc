@@ -1554,22 +1554,26 @@ cpu_alert_type flag_interrupt(irq_type irq_raised)
   return check_interrupt();
 }
 
-#ifndef HAVE_DYNAREC
+#if !defined(HAVE_DYNAREC) || defined(SH4_ARCH)
+
+/* (the SH4 dynarec reaches these through C, they stay here; aligned for
+   word accesses) */
+#define CPU_DATA_ALIGN __attribute__((aligned(32)))
 
 // When switching modes set spsr[new_mode] to cpsr. Modifying PC as the
 // target of a data proc instruction will set cpsr to spsr[cpu_mode].
-u32 reg[64];
+u32 reg[64] CPU_DATA_ALIGN;
 u32 spsr[6];
 u32 reg_mode[7][7];
 
 u8 *memory_map_read [8 * 1024];
-u16 oam_ram[512];
-u16 palette_ram[512];
-u16 palette_ram_converted[512];
-u8 ewram[1024 * 256 * 2];
-u8 iwram[1024 * 32 * 2];
-u8 vram[1024 * 96];
-u16 io_registers[512];
+u16 oam_ram[512] CPU_DATA_ALIGN;
+u16 palette_ram[512] CPU_DATA_ALIGN;
+u16 palette_ram_converted[512] CPU_DATA_ALIGN;
+u8 ewram[1024 * 256 * 2] CPU_DATA_ALIGN;
+u8 iwram[1024 * 32 * 2] CPU_DATA_ALIGN;
+u8 vram[1024 * 96] CPU_DATA_ALIGN;
+u16 io_registers[512] CPU_DATA_ALIGN;
 #endif
 
 static u32 execute_arm_internal(u32 cycles, bool vram_only)

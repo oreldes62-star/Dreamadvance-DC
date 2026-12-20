@@ -3123,6 +3123,19 @@ static s32 load_gamepak_raw(const char *name)
     // Unmap the ROM space since we will re-map it now
     map_null(read, 0x8000000, 0xD000000);
 
+    /* Start from a clean page queue: the previous game's LRU order and
+     * physical indexes are stale.  Evicting them here would unmap pages
+     * of the new game (old phy_rom indexes) and mismatch queue entries
+     * with the buffer slots the new pages are loaded into. */
+    for (i = 0; i < 1024; i++)
+    {
+      gamepak_blk_queue[i].next_lru = (u16)(i + 1);
+      gamepak_blk_queue[i].phy_rom = -1;
+    }
+    gamepak_lru_head = 0;
+    gamepak_lru_tail = 32 * gamepak_buffer_count - 1;
+    memset(gamepak_sticky_bit, 0, sizeof(gamepak_sticky_bit));
+
     // Proceed to read the whole ROM or as much as possible.
     for (i = 0; i < ldblks; i++)
     {

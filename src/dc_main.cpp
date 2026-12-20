@@ -96,6 +96,7 @@ uint8 button_layout = 0;       /* 0 positional (A=B), 1 letters (A=A) */
 bool opt_sprite_limit = true;
 uint8 bios_choice = 0;         /* 0 auto, 1 built-in, 2 official */
 bool boot_bios_intro = false;
+bool use_dynarec = true;       /* ARM -> SH4 recompiler (else interpreter) */
 
 /* global values kept aside while a game uses its own settings */
 static bool game_override = false;
@@ -144,7 +145,8 @@ struct SDreamAdvanceSettings
 	uint8 sprite_limit;
 	uint8 bios;
 	uint8 boot_intro;
-	uint8 pad[5];
+	uint8 interpreter;   /* 1 = interpreter instead of the recompiler */
+	uint8 pad[4];
 };
 
 static void set_aspect(uint8 mode)
@@ -335,6 +337,7 @@ void SaveSettings()
 	s.sprite_limit = opt_sprite_limit;
 	s.bios = bios_choice;
 	s.boot_intro = boot_bios_intro;
+	s.interpreter = use_dynarec ? 0 : 1;
 	if (had_game)
 	{
 		frameskip_setting = keep.skip; frame_mix = keep.frame_mix;
@@ -389,6 +392,7 @@ void LoadSettings()
 	opt_sprite_limit = s.sprite_limit;
 	bios_choice = s.bios <= 2 ? s.bios : 0;
 	boot_bios_intro = s.boot_intro;
+	use_dynarec = !s.interpreter;
 }
 
 /* ---------------------------------------------------------------------
@@ -751,7 +755,7 @@ static bool options_changed = true;
 
 static const char* option_value(const char* key)
 {
-	if (!strcmp(key, "gpsp_drc")) return "disabled";
+	if (!strcmp(key, "gpsp_drc")) return use_dynarec ? "enabled" : "disabled";
 	if (!strcmp(key, "gpsp_bios")) return bios_choice == 1 ? "builtin" : bios_choice == 2 ? "official" : "auto";
 	if (!strcmp(key, "gpsp_boot_mode")) return boot_bios_intro ? "bios" : "game";
 	if (!strcmp(key, "gpsp_frameskip")) return "disabled";
@@ -1876,6 +1880,7 @@ void OnChangeAutoSRAM(DCMenu* m, DCMenuItem* i, int v) { auto_save_sram = v ? tr
 void OnChangeSound(DCMenu* m, DCMenuItem* i, int v) { sound_enabled = v ? true : false; }
 void OnChangeBios(DCMenu* m, DCMenuItem* i, int v) { bios_choice = v; }
 void OnChangeBoot(DCMenu* m, DCMenuItem* i, int v) { boot_bios_intro = v ? true : false; }
+void OnChangeCpu(DCMenu* m, DCMenuItem* i, int v) { use_dynarec = v ? true : false; }
 
 void OnChangeMenuMusic(DCMenu* m, DCMenuItem* i, int v)
 {
@@ -1933,6 +1938,9 @@ void OnOptions(DCMenu* pMenu, DCMenuItem* pMenuItem, int value)
 	it = options_menu.AddItem("Boot", OnChangeBoot);
 	it->AddChoice("Game", 0, !boot_bios_intro);
 	it->AddChoice("BIOS Intro", 1, boot_bios_intro);
+	it = options_menu.AddItem("CPU (next game)", OnChangeCpu);
+	it->AddChoice("Recompiler", 1, use_dynarec);
+	it->AddChoice("Interpreter", 0, !use_dynarec);
 	DCMenuItem* adjust_item = options_menu.AddItem("Adjust Screen", OnAdjustScreen);
 	adjust_item->user_data = (void*) 0;
 	options_menu.Run();

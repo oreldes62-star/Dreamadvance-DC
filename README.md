@@ -4,7 +4,9 @@
 
 - **Cœur** : [gpSP](https://github.com/libretro/gpsp) (Exophase, équipe
   libretro), la version libretro maintenue, piloté par son API libretro.
-  Pour l'instant en **interpréteur** (pas encore de recompilateur SH4).
+  Avec un **recompilateur ARM/Thumb -> SH4** écrit pour la Dreamcast
+  (`core/gpsp/sh4/`) : Pokémon et Street Fighter Alpha 3 tournent à
+  59/60 images GBA par seconde dans flycast (l'interpréteur en faisait 12).
 - **Interface** : celle de snes-dc (Super Famicast), reprise et adaptée :
   thèmes avec musique, liste des ROMs avec jaquettes, récents / favoris,
   menu en jeu, save states, screenshots, carte SD ou VMU.
@@ -69,6 +71,8 @@ master de décembre 2026.
   limite de sprites.
 - **Compteur FPS** : images affichées, images GBA émulées par seconde,
   part du son produite à temps.
+- **CPU** (Options, pris en compte au prochain jeu) : Recompiler (par
+  défaut) ou Interpreter (plus lent, pour comparer si un jeu bugue).
 - **BIOS** : le BIOS libre intégré à gpSP par défaut ; ton propre
   `gba_bios.bin` est utilisé s'il est sur la carte SD
   (`dreamadvance/bios/`) ou dans `cd/bios/` (option BIOS : Auto /
@@ -76,8 +80,9 @@ master de décembre 2026.
 
 ## Mémoire
 
-La Dreamcast n'a que 16 Mo. Le programme en prend ~2,6 Mo ; la ROM a
-9 Mo de RAM (`make ROM_MB=n` pour changer). Les ROMs plus grosses
+La Dreamcast n'a que 16 Mo. Le programme en prend ~6 Mo (dont 2,4 Mo de
+cache de code recompilé) ; la ROM a 8 Mo de RAM (`make ROM_MB=n` pour
+changer) : les jeux de 8 Mo ou moins sont entièrement en mémoire. Les ROMs plus grosses
 (16 / 32 Mo) sont lues par blocs de 32 Ko à la demande (cache LRU de
 gpSP) : sur CD ça peut provoquer des petits ralentissements quand le jeu
 va chercher des données éloignées, beaucoup moins depuis une carte SD.
@@ -94,7 +99,16 @@ Le moins possible, pour pouvoir reprendre les mises à jour :
 - `gba_memory.c` : tampons de ROM alignés sur 32 octets, et
   `vfs_implementation.c` : stdio sans tampon. Ensemble, ils laissent
   KallistiOS lire le disque en DMA directement dans la RAM de la ROM :
-  9 Mo se chargent en ~1 s au lieu de plus d'une minute.
+  9 Mo se chargent en ~1 s au lieu de plus d'une minute ;
+- `gba_memory.c` : la file des pages de ROM est remise à zéro à chaque
+  chargement (sinon, après un jeu lu par blocs comme Pokémon, le jeu
+  suivant perdait des pages et plantait) ;
+- BIOS libre (`bios/open_gba_bios.bin`) : Halt / Stop / CustomHalt
+  n'écrasent plus r3. Le vrai BIOS le conserve et Street Fighter Alpha 3
+  en dépend : sans ça il restait bloqué sur « Licensed by Nintendo » ;
+- recompilateur SH4 : `sh4/sh4_emit.h` (générateur de code),
+  `sh4/sh4_stub.S` (entrée / sortie du code, mémoire, interruptions),
+  quelques lignes dans `cpu_threaded.c` et `cpu.cc`.
 
 ## Cadence et son
 
@@ -119,19 +133,22 @@ cadence à 59,73 Hz.
   state et load state (sur VMU), écriture de la sauvegarde du jeu (VMU),
   retour au menu avec l'image du jeu en pause, menu Options, compteur FPS.
   Sur les ROMs de test : 57 images affichées, 59/60 émulées, son 100 %.
-- Pokémon Version Vert Feuille (16 Mo, donc avec lecture par blocs)
-  testé dans flycast jusqu'aux premiers écrans de jeu ; Street Fighter
-  Alpha 3 (8 Mo) testé seulement avec la version PC du cœur (démarre).
-  Jaquettes trouvées pour les deux. **Vitesse de l'interpréteur : ~12 images GBA par
-  seconde sur 60 dans Pokémon** (environ 20 %). Sur PC, 80 % du temps
-  part dans l'interpréteur ARM : le recompilateur SH4 est indispensable.
+- Recompilateur vérifié contre l'interpréteur avec qemu-sh4 : mêmes
+  résultats aux tests arm.gba / thumb.gba de jsmolka, même image de
+  Pokémon après 1800 images, Street Fighter jusqu'aux combats.
+- Dans flycast, avec le recompilateur : **Pokémon Version Vert Feuille**
+  (16 Mo, lecture par blocs) 55-59 images/s, emu 58-59/60, son 100 %
+  (intro, titre, début du jeu) ; **Street Fighter Alpha 3** (8 Mo) 57
+  images/s, emu 59/60, son 100 % en combat. Passer d'un jeu à l'autre
+  fonctionne. L'interpréteur faisait ~12/60.
+  Jaquettes trouvées pour les deux.
 - Pas encore testé : la carte SD, la vraie console.
 
 ## Prochaines étapes
 
-1. Mesurer la vitesse sur vraie console (interpréteur).
-2. **Recompilateur ARM/Thumb -> SH4** (`core/gpsp/sh4/`), sur le modèle des
-   backends ARM/MIPS/x86 de gpSP : c'est ce qui donnera la pleine vitesse.
+1. Mesurer la vitesse sur vraie console.
+2. Optimiser le recompilateur (drapeaux gardés en registres, accès mémoire
+   en ligne) pour garder de la marge dans les jeux lourds.
 3. Rendu des plans et sprites par le PVR (comme dans snes-dc).
 4. Codes de triche (gpSP sait lire GameShark / Action Replay).
 
