@@ -24,7 +24,7 @@ FRONT_CPP = src/dc_main.cpp src/dc_utils.cpp src/dc_vmu.cpp src/dc_menu.cpp \
             src/dc_controller.cpp src/dc_file_browser.cpp src/pvr_texture.cpp \
             src/scherzo_snd_stream.cpp src/XML.cpp src/dc_storage.cpp src/dc_boxart.cpp \
             src/dc_gamedata.cpp src/dc_vmustate.cpp
-FRONT_C = src/utils.c src/dc_zip.c
+FRONT_C = src/utils.c src/dc_zip.c src/dc_romcache.c
 
 OBJS = $(CORE_C:.c=.o) $(CORE_CC:.cc=.o) $(CORE_S:.S=.o) \
        $(FRONT_CPP:.cpp=.o) $(FRONT_C:.c=.o) romdisk.o

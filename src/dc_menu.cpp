@@ -183,8 +183,11 @@ bool DCMenu::PollController()
   		if (m_current_wait > repeat_wait)
   		{
  			--m_current_index;
+ 			/* a new press on the first item jumps to the last one
+ 			   (holding the pad stops at the top) */
  			if (m_current_index < 0)
- 				m_current_index = 0;
+ 				m_current_index = controller->JustPressed(CONT_DPAD_UP) ?
+ 					((int16) item_count) - 1 : 0;
  			m_current_wait = 0;
 		}
 		else
@@ -197,8 +200,10 @@ bool DCMenu::PollController()
   		if (m_current_wait > repeat_wait)
   		{
  			++m_current_index;
+ 			/* and a new press on the last item goes back to the first */
  			if (m_current_index == ((int16) item_count))
- 				--m_current_index;
+ 				m_current_index = controller->JustPressed(CONT_DPAD_DOWN) ?
+ 					0 : ((int16) item_count) - 1;
  			m_current_wait = 0;
 		}
 		else

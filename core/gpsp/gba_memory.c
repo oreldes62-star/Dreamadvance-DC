@@ -17,6 +17,9 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#ifdef DREAMCAST
+#include "../../src/dc_romcache.h"
+#endif
 #include "common.h"
 #include "streams/file_stream.h"
 #ifdef DREAMCAST
@@ -2664,6 +2667,9 @@ static u32 evict_gamepak_page(void)
   // We unmap the ROM page if it was mapped, ensure we do not access it
   // without triggering a "page fault"
   if (phyrom >= 0) {
+#ifdef DREAMCAST
+    romcache_put(phyrom, &gamepak_buffers[ret / 32][32 * 1024 * (ret % 32)]);
+#endif
     map_rom_entry(read, phyrom, NULL, gamepak_size >> 15);
   }
 
@@ -2727,8 +2733,11 @@ static u8 *load_one_gamepak_page(u32 physical_index)
   if (gamepak_mirror_1m && gamepak_file_blocks != 0)
     file_index %= gamepak_file_blocks;
 
-  filestream_seek(gamepak_file_large, file_index * (32 * 1024), SEEK_SET);
+#ifdef DREAMCAST
+  if (!romcache_get(physical_index, swap_location))
+#endif
   {
+    filestream_seek(gamepak_file_large, file_index * (32 * 1024), SEEK_SET);
     u32 read_len = (u32)filestream_read(gamepak_file_large, swap_location, (32 * 1024));
     if (read_len < (32 * 1024))
       memset(swap_location + read_len, 0xFF, (32 * 1024) - read_len);
@@ -3103,6 +3112,53 @@ unsigned memory_write_savestate(u8 *dst)
   return (unsigned int)(dst - startp);
 }
 
+#ifdef DREAMCAST
+/* The second-level cache belongs to the loaded game: freed, and the ROM
+   buffer made whole again, before the next one is loaded. */
+void gamepak_buffers_restore(void)
+{
+  romcache_shutdown();
+  while (gamepak_buffer_count < ROM_BUFFER_SIZE)
+  {
+    void *ptr = memalign(32, gamepak_buffer_blocksize);
+    if (!ptr)
+      break;
+    gamepak_buffers[gamepak_buffer_count++] = (u8*)ptr;
+  }
+}
+
+/* Fills the second-level cache at load time, from the end of the ROM
+   backwards (the first megabytes are in RAM already).  Read 1 MB at a
+   time, in order, so the disc seeks only between the chunks. */
+static void gamepak_fill_romcache(u32 first_page)
+{
+  u8 *tmp = (u8*)memalign(32, 32 * 1024);
+  s32 chunk;
+  if (!tmp)
+    return;
+  for (chunk = (s32)((gamepak_file_blocks - 1) / 32);
+       chunk >= 0 && romcache_free_slots(); chunk--)
+  {
+    u32 p = (u32)chunk * 32, end = p + 32;
+    if (end > gamepak_file_blocks)
+      end = gamepak_file_blocks;
+    if (p < first_page)
+      p = first_page;
+    if (p >= end)
+      break;
+    filestream_seek(gamepak_file_large, p * (32 * 1024), SEEK_SET);
+    for (; p < end && romcache_free_slots(); p++)
+    {
+      u32 n = (u32)filestream_read(gamepak_file_large, tmp, 32 * 1024);
+      if (n < 32 * 1024)
+        memset(tmp + n, 0xFF, 32 * 1024 - n);
+      romcache_put(p, tmp);
+    }
+  }
+  free(tmp);
+}
+#endif
+
 static void reset_gamepak_pages(void)
 {
   unsigned i;
@@ -3279,6 +3335,11 @@ static s32 load_gamepak_raw(const char *name)
     // Load stuff in 1MB chunks
     u32 buf_blocks = (raw_size + gamepak_buffer_blocksize-1) / (gamepak_buffer_blocksize);
     u32 rom_blocks = gamepak_size >> 15;
+#ifdef DREAMCAST
+    romcache_shutdown();
+    if (buf_blocks > gamepak_buffer_count)
+      romcache_init(gamepak_file_blocks - 32 * gamepak_buffer_count);
+#endif
     u32 ldblks = buf_blocks < gamepak_buffer_count ?
                     buf_blocks : gamepak_buffer_count;
 
@@ -3317,6 +3378,10 @@ static s32 load_gamepak_raw(const char *name)
         map_rom_entry(read, phyn, blkptr, rom_blocks);
       }
     } 
+#ifdef DREAMCAST
+    if (buf_blocks > gamepak_buffer_count)
+      gamepak_fill_romcache(32 * gamepak_buffer_count);
+#endif
 
     return 0;
   }

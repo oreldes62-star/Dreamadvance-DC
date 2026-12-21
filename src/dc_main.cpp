@@ -41,6 +41,8 @@ extern "C" {
 	extern uint8_t gamepak_backup[1024 * 128];
 	extern uint32_t gamepak_buffer_count;
 	extern uint8_t *gamepak_buffers[32];
+	void gamepak_buffers_restore(void);
+	uint8_t *dynarec_scratch(uint32_t *size);
 	int dc_skip_this_frame = 0;
 	void retro_set_input_state(retro_input_state_t cb);
 }
@@ -1224,22 +1226,97 @@ static void flush_backup_if_dirty()
 /* ---------------------------------------------------------------------
    Save states (gpSP state, gzip): SD card or VMU */
 
-static uint8* state_buf = NULL;
-static size_t state_size = 0;
+/* Save states work in the dynarec's ROM code cache (2 MB, borrowed and
+   flushed): the state, zlib's tables and the compressed copy all fit,
+   whatever the state of the heap. */
+static uint8* scr_base = NULL;
+static uint32 scr_size = 0, scr_used = 0;
 
-static bool state_alloc()
+static void scratch_begin()
 {
-	if (state_buf)
-		return true;
-	state_size = retro_serialize_size();
-	state_buf = (uint8*) malloc(state_size);
-	return state_buf != NULL;
+	uint32_t sz = 0;
+	scr_base = dynarec_scratch(&sz);
+	scr_size = sz;
+	scr_used = 0;
 }
 
-static void state_free()
+static uint8* scratch_get(uint32 n)
 {
-	free(state_buf);
-	state_buf = NULL;
+	n = (n + 31) & ~31u;
+	if (!scr_base || scr_used + n > scr_size)
+		return NULL;
+	uint8* p = scr_base + scr_used;
+	scr_used += n;
+	return p;
+}
+
+static voidpf scratch_zalloc(voidpf, uInt items, uInt size)
+{
+	return (voidpf) scratch_get(items * size);
+}
+
+static void scratch_zfree(voidpf, voidpf) { }
+
+/* gzip in memory; returns the compressed size, 0 on failure */
+static uint32 gz_compress(const void* in, uint32 n, uint8* out, uint32 cap, int level)
+{
+	z_stream z;
+	memset(&z, 0, sizeof(z));
+	z.zalloc = scratch_zalloc;
+	z.zfree = scratch_zfree;
+	if (deflateInit2(&z, level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+		return 0;
+	z.next_in = (Bytef*) in;
+	z.avail_in = n;
+	z.next_out = out;
+	z.avail_out = cap;
+	int r = deflate(&z, Z_FINISH);
+	uint32 len = z.total_out;
+	deflateEnd(&z);
+	return r == Z_STREAM_END ? len : 0;
+}
+
+static uint32 gz_uncompress(const void* in, uint32 n, uint8* out, uint32 cap)
+{
+	z_stream z;
+	memset(&z, 0, sizeof(z));
+	z.zalloc = scratch_zalloc;
+	z.zfree = scratch_zfree;
+	if (inflateInit2(&z, 15 + 32) != Z_OK)
+		return 0;
+	z.next_in = (Bytef*) in;
+	z.avail_in = n;
+	z.next_out = out;
+	z.avail_out = cap;
+	int r = inflate(&z, Z_FINISH);
+	uint32 len = z.total_out;
+	inflateEnd(&z);
+	return r == Z_STREAM_END ? len : 0;
+}
+
+static bool write_file(const char* path, const void* data, uint32 n)
+{
+	FILE* f = fopen(path, "wb");
+	if (!f)
+		return false;
+	bool ok = fwrite(data, 1, n, f) == n;
+	return (fclose(f) == 0) && ok;
+}
+
+/* reads a whole file into the scratch memory; returns its size or -1 */
+static int read_file_scratch(const char* path, uint8** out)
+{
+	FILE* f = fopen(path, "rb");
+	if (!f)
+		return -1;
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8* p = n > 0 ? scratch_get((uint32) n) : NULL;
+	bool ok = p && fread(p, 1, n, f) == (size_t) n;
+	fclose(f);
+	*out = p;
+	return ok ? (int) n : -1;
 }
 
 static void state_path(int slot, char* out, size_t out_size)
@@ -1288,26 +1365,29 @@ static void thumb_path(int slot, char* out, size_t out_size)
 static bool state_save(int slot, bool quiet)
 {
 	char path[0x200], ctemp[0x300];
-	if (!state_alloc() || !retro_serialize(state_buf, state_size))
+	uint32 size = retro_serialize_size();
+	scratch_begin();
+	uint8* state = scratch_get(size);
+	if (!state || !retro_serialize(state, size))
 	{
-		state_free();
 		if (!quiet)
 			ShowMsg("Not enough memory for the state");
 		return false;
 	}
 	bool vmu = states_on_vmu();
-	if (vmu)
-		strcpy(path, VMU_STATE_TMP);
-	else
-		state_path(slot, path, sizeof(path));
-	bool ok = write_gz(path, state_buf, state_size, vmu ? 9 : 3);
-	state_free();
+	/* zlib's tables first, then the output gets all that is left */
+	uint32 mark = scr_used;
+	uint8* zwork = scratch_get(300 * 1024);
+	scr_used = mark;
+	uint32 cap = zwork ? scr_size - scr_used - 300 * 1024 : 0;
+	uint8* out = cap > 0 ? scr_base + scr_used + 300 * 1024 : NULL;
+	uint32 len = out ? gz_compress(state, size, out, cap, vmu ? 9 : 3) : 0;
+	bool ok = len > 0;
 	if (ok && vmu)
 	{
 		char base[200];
 		storage_rom_basename(rom_filename, base, sizeof(base));
-		ok = vmustate_save(path, rom_crc, slot, base);
-		fs_unlink(path);
+		ok = vmustate_save_mem(out, len, rom_crc, slot, base);
 		if (!ok)
 		{
 			if (!quiet)
@@ -1315,15 +1395,23 @@ static bool state_save(int slot, bool quiet)
 			return false;
 		}
 	}
+	else if (ok)
+	{
+		state_path(slot, path, sizeof(path));
+		ok = write_file(path, out, len);
+	}
 	if (ok && !vmu && have_picture)
 	{
-		uint16* pic = (uint16*) malloc(GBA_W * GBA_H * 2);
-		if (pic)
+		scr_used = 0;
+		uint16* pic = (uint16*) scratch_get(GBA_W * GBA_H * 2);
+		uint8* zout = scratch_get(GBA_W * GBA_H * 2 + 1024);
+		if (pic && zout)
 		{
 			read_game_picture(pic);
+			uint32 zl = gz_compress(pic, GBA_W * GBA_H * 2, zout, GBA_W * GBA_H * 2 + 1024, 3);
 			thumb_path(slot, path, sizeof(path));
-			write_gz(path, pic, GBA_W * GBA_H * 2, 3);
-			free(pic);
+			if (zl)
+				write_file(path, zout, zl);
 		}
 	}
 	if (ok)
@@ -1351,11 +1439,19 @@ static bool state_load(int slot, bool quiet)
 		}
 		return false;
 	}
+	uint32 size = retro_serialize_size();
+	scratch_begin();
+	uint8* state = scratch_get(size);
+	uint8* packed = NULL;
+	int plen = -1;
 	bool vmu = states_on_vmu();
 	if (vmu)
 	{
-		strcpy(path, VMU_STATE_TMP);
-		if (!vmustate_load(rom_crc, slot, path))
+		packed = scr_base + scr_used;
+		plen = vmustate_load_mem(rom_crc, slot, packed, scr_size - scr_used);
+		if (plen > 0)
+			scratch_get((uint32) plen);
+		else
 		{
 			if (!quiet)
 				ShowMsg("Could not read the state from the VMU");
@@ -1363,12 +1459,12 @@ static bool state_load(int slot, bool quiet)
 		}
 	}
 	else
+	{
 		state_path(slot, path, sizeof(path));
-	bool ok = state_alloc() && read_gz(path, state_buf, state_size) == (int) state_size
-		&& retro_unserialize(state_buf, state_size);
-	state_free();
-	if (vmu)
-		fs_unlink(path);
+		plen = read_file_scratch(path, &packed);
+	}
+	bool ok = state && plen > 0 && gz_uncompress(packed, (uint32) plen, state, size) == size
+		&& retro_unserialize(state, size);
 	if (!quiet)
 	{
 		sprintf(ctemp, ok ? "State %i loaded" : "Could not load state %i", slot);
@@ -2174,6 +2270,28 @@ static void ReadJoystick()
 	held[DCB_START] = c->IsPressed(CONT_START);
 	held[DCB_L] = c->GetLTrig() > 128;
 	held[DCB_R] = c->GetRTrig() > 128;
+	{
+		/* L+R is the start of the menu combo (L+R+Start): keep both
+		   triggers away from the game while they are held together,
+		   and hold back a lone trigger for 2 frames so that the
+		   second one has time to come (else Pokémon, for one, opens
+		   its help screen before the menu). */
+		static bool lr_combo = false;
+		static int trig_frames = 0;
+		if (held[DCB_L] && held[DCB_R])
+			lr_combo = true;
+		else if (!held[DCB_L] && !held[DCB_R])
+			lr_combo = false;
+		if (held[DCB_L] || held[DCB_R])
+		{
+			if (trig_frames < 2)
+				++trig_frames;
+		}
+		else
+			trig_frames = 0;
+		if (lr_combo || trig_frames < 2)
+			held[DCB_L] = held[DCB_R] = false;
+	}
 	static const int act_bit[ACT_COUNT] = { -1,
 		RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B,
 		RETRO_DEVICE_ID_JOYPAD_L, RETRO_DEVICE_ID_JOYPAD_R,
@@ -2399,6 +2517,7 @@ void LoadROMWorker()
 	game_loaded = false;
 	have_picture = false;
 	load_error = NULL;
+	gamepak_buffers_restore();     /* full ROM buffer back (paged games give 1 MB) */
 	choose_system_dir();
 	options_changed = true;
 	snprintf(load_path, sizeof(load_path), "%s", rom_filename);

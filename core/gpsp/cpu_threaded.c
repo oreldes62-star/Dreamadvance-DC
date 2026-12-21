@@ -3581,6 +3581,17 @@ void init_dynarec_caches(void)
   iwram_code_max = 0x8000;
 }
 
+/* Dreamcast: the frontend borrows the ROM code cache as scratch memory
+   for save states (no 400 KB block to find in the heap).  The cache is
+   flushed: the code is translated again when the game resumes. */
+u8 *dynarec_scratch(u32 *size)
+{
+  u32 off = (rom_cache_watermark + 31) & ~31u;
+  flush_translation_cache_rom();
+  *size = ROM_TRANSLATION_CACHE_SIZE - off;
+  return &rom_translation_cache[off];
+}
+
 void flush_dynarec_caches(void)
 {
   /* Flush ROM and RAM caches. */

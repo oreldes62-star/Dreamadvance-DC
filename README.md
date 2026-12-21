@@ -41,7 +41,11 @@ master de décembre 2026.
 
 ## Fonctions
 
-- **Menu en jeu : L + R + Start** : reprendre, save state, load state,
+- Dans tous les menus, **haut sur le premier élément va au dernier** (et
+  bas sur le dernier revient au premier) : « Quit to Main Menu » est à
+  un appui depuis « Resume Game ».
+- **Menu en jeu : L + R + Start** (L et R ne sont pas transmis au jeu
+  quand ils sont appuyés ensemble, sinon Pokémon ouvrait son aide) : reprendre, save state, load state,
   screenshot, écrire la sauvegarde du jeu, format de l'image, triches,
   ajuster l'écran, thème depuis l'écran (carte SD), réglages du jeu,
   reset, retour au menu.
@@ -107,9 +111,28 @@ master de décembre 2026.
 La Dreamcast n'a que 16 Mo. Le programme en prend ~6 Mo (dont 2,4 Mo de
 cache de code recompilé) ; la ROM a 8 Mo de RAM (`make ROM_MB=n` pour
 changer) : les jeux de 8 Mo ou moins sont entièrement en mémoire. Les ROMs plus grosses
-(16 / 32 Mo) sont lues par blocs de 32 Ko à la demande (cache LRU de
-gpSP) : sur CD ça peut provoquer des petits ralentissements quand le jeu
-va chercher des données éloignées, beaucoup moins depuis une carte SD.
+(16 / 32 Mo) sont lues par blocs de 32 Ko à la demande (cache de gpSP).
+
+Une lecture sur le disque coûte un déplacement de la tête (souvent
+100 ms ou plus sur un vrai lecteur) : c'était la cause des à-coups dans
+Pokémon (lancer d'une Poké Ball, attaques). Les blocs qui ne tiennent pas
+en RAM vont donc dans un **second cache** (`src/dc_romcache.c`) :
+
+- la mémoire vidéo libre (~3,2 Mo) puis la mémoire du processeur son
+  (~1,3 Mo), remplies pendant le chargement, depuis la fin de la ROM ;
+- un bloc qui sort de la RAM y est copié, un bloc qui y revient en sort
+  (cache exclusif) : environ 1 ms au lieu d'une lecture disque ;
+- les blocs de remplissage (que des 0xFF) ne prennent pas de place.
+
+Pokémon Vert Feuille n'a qu'environ 9 Mo de vraies données sur 16 : le
+jeu entier tient en RAM + second cache, il n'y a plus aucune lecture
+disque après le chargement (vérifié dans flycast : combat, Poké Ball,
+attaques, 0 lecture disque).
+
+Les **save states** n'utilisent plus le tas (il fallait 430 Ko d'un seul
+tenant, ce qui échouait souvent en cours de partie) : l'état, les tables
+de zlib et la copie compressée se font dans le cache de code recompilé,
+vidé pour l'occasion (le code est retraduit en quelques millisecondes).
 
 ## Ce qui a été changé dans gpSP
 

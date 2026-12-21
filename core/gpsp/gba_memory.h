@@ -329,6 +329,9 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
 s32 load_bios(char *name);
 void init_memory(void);
 void init_gamepak_buffer(void);
+#ifdef DREAMCAST
+void gamepak_buffers_restore(void);
+#endif
 void rtc_set_time_source(rtc_time_source_type source);
 void rtc_set_calendar(const struct retro_calendar_time_interface *calendar);
 void rtc_carry_elapsed_time(void);
