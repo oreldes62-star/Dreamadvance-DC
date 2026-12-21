@@ -160,9 +160,14 @@ Le moins possible, pour pouvoir reprendre les mises à jour :
 ## Cadence et son
 
 Le son sort à 32768 Hz. Le flux AICA est l'horloge maîtresse : après
-chaque image on attend tant que plus de 3 images de son sont en attente ;
-si l'émulation est en retard, l'image suivante n'est pas dessinée
-(frameskip auto, 4 de suite au plus). Un petit thread garde le tampon AICA
+chaque image on attend tant que plus de 4 images de son (~67 ms) sont en
+attente. L'image suivante n'est pas dessinée (frameskip auto, 4 de suite
+au plus) dès qu'il reste moins de 2 images de son, ou qu'une image a pris
+plus de 16,7 ms sans attente avec moins de 3 images en réserve.
+Auparavant on attendait que la réserve soit presque vide : dans les
+combats de Pokémon le son coupait (~6000 échantillons manquants sur 40 s
+dans flycast, 0 maintenant ; en échange un peu plus d'images sautées dans
+les scènes lourdes). Un petit thread garde le tampon AICA
 rempli pendant qu'une image est émulée. Sans son, c'est le timer SH4 qui
 cadence à 59,73 Hz.
 

@@ -775,7 +775,7 @@ static bool game_sound_on = false;
 
 static inline uint32 snd_level() { return snd_wr - snd_rd; }
 static inline uint32 snd_frame_samples() { return SOUND_RATE * GBA_FRAME_US / 1000000; }
-static inline uint32 snd_target() { return 3 * snd_frame_samples(); }
+static inline uint32 snd_target() { return 4 * snd_frame_samples(); }
 
 static size_t audio_batch(const int16_t* data, size_t frames)
 {
@@ -887,6 +887,7 @@ static void game_sound_stop()
    sound, the SH4 timer paces at 59.73 Hz. */
 
 static uint64 next_frame_us = 0;
+static uint32 last_frame_us = 0;      /* time of the last retro_run */
 static uint32 skipped_in_row = 0;
 static uint32 fixed_skip_counter = 0;
 
@@ -896,9 +897,19 @@ static void pace_frame()
 	if (game_sound_on)
 	{
 		uint32 target = snd_target();
+		bool waited = false;
 		while (snd_level() > target)
+		{
 			thd_sleep(1);
-		behind = snd_level() < snd_frame_samples();
+			waited = true;
+		}
+		/* Skip the next picture when the sound queue gets low (2 frames
+		   left), or as soon as a frame took longer than real time without
+		   any wait: waiting until the queue was nearly empty was too late,
+		   the sound ran dry during heavy scenes. */
+		uint32 lvl = snd_level();
+		behind = lvl < 2 * snd_frame_samples()
+			|| (!waited && last_frame_us > GBA_FRAME_US && lvl < target - snd_frame_samples());
 	}
 	else
 	{
@@ -3110,7 +3121,11 @@ extern "C" int main(int argc, char** argv)
 			ff_mute = false;
 			dc_skip_this_frame = keep;
 		}
-		retro_run();
+		{
+			uint64 t0 = timer_us_gettime64();
+			retro_run();
+			last_frame_us = (uint32) (timer_us_gettime64() - t0);
+		}
 		rumble_update();
 		autosave_check();
 		pace_frame();
