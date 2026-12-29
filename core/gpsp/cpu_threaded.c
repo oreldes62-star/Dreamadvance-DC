@@ -3201,6 +3201,8 @@ if (ram_region) {                                                             \
       return false;                                                          \
     }                                                                        \
     generate_vram_interpreter(type);                                         \
+    /* 32-bit block headers: keep them aligned (real SH4) */                 \
+    translation_ptr = (u8 *)(((uintptr_t)translation_ptr + 3) & ~(uintptr_t)3);\
     rom_translation_ptr = translation_ptr;                                   \
     return true;                                                             \
   }
@@ -3358,6 +3360,11 @@ TRANSLATOR_ATTR bool translate_block_arm(u32 pc, bool ram_region)
     }
   }
 
+#ifdef SH4_ARCH
+  /* The next block starts with a header of 32-bit words: on a real SH4 an
+     unaligned access is an address error (Flycast lets it through). */
+  translation_ptr = (u8 *)(((uintptr_t)translation_ptr + 3) & ~(uintptr_t)3);
+#endif
   if (ram_region)
     ram_translation_ptr = translation_ptr;
   else
@@ -3500,6 +3507,11 @@ TRANSLATOR_ATTR bool translate_block_thumb(u32 pc, bool ram_region)
     }
   }
 
+#ifdef SH4_ARCH
+  /* The next block starts with a header of 32-bit words: on a real SH4 an
+     unaligned access is an address error (Flycast lets it through). */
+  translation_ptr = (u8 *)(((uintptr_t)translation_ptr + 3) & ~(uintptr_t)3);
+#endif
   if (ram_region)
     ram_translation_ptr = translation_ptr;
   else

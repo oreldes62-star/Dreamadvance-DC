@@ -476,7 +476,7 @@ static pvr_init_params_t pvr_params =
 {
 	{ PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_0 },
 	512 * 1024,
-	0, 0, 0
+	0, 0, 0, 3	/* dernier : reserve des tuiles ; a 0, le texte disparait sur la vraie console */
 };
 
 #define TEX_RING 4
@@ -3089,8 +3089,21 @@ extern "C" int main(int argc, char** argv)
 	sprintf(ctemp, "%s/splash.bmp", theme_root());
 	ShowSplash(ctemp, 2500, 1500, InitTheme);
 
+#ifdef DC_AUTOROM	/* essai : lance un jeu sans passer par le menu */
+	strcpy(rom_filename, "/cd/roms/test.gba");
+	LoadROMWorker();
+	printf("ESSAI: chargement %s\n", load_success ? "ok" : "refuse");
+	if (load_success)
+	{
+		StopMusic(); game_loaded = true; rom_crc = compute_rom_key(); apply_game_settings(); load_backup(); retro_reset();
+		game_sound_start(); paused = false;
+	}
+#endif
 	while (1)
 	{
+#ifdef DC_AUTOROM
+		{ static int n; if (n < 5 || n % 60 == 0) printf("ESSAI: image %d pause %d\n", n, paused); ++n; }
+#endif
 		if (paused)
 		{
 			rumble_stop();

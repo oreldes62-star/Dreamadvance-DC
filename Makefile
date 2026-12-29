@@ -52,6 +52,10 @@ include $(KOS_BASE)/Makefile.rules
 %.o: %.cc
 	kos-c++ $(CXXFLAGS) $(KOS_CPPFLAGS) -c $< -o $@
 
+# menus: size first
+src/%.o: src/%.cpp
+	kos-c++ $(CXXFLAGS) $(KOS_CPPFLAGS) -Os -c $< -o $@
+
 # the renderer is the hottest C code: more aggressive optimisation
 VIDEO_OPT ?= -O3
 $(CORE)/video.o: $(CORE)/video.cc
